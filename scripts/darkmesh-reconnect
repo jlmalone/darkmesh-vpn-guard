@@ -218,7 +218,7 @@ tunnel_iface() {
 # Session\Interface preference, which is set ONLY by the WebUI's
 # current_network_interface key — NOT the legacy ini Connection\* keys the doctor
 # used to write. So we re-pin the RUNNING session through the API: correct key,
-# applied through the current session or a contained restart. (Transfer nodes run WebUI
+# verified before guarded recovery. A stale running session stays contained. (Transfer nodes run WebUI
 # LocalHostAuth=off, so localhost needs no login; we attempt a keychain login if a
 # node requires auth.)
 # Real transfer-client specifics (app / process / .ini section / API base) load
@@ -226,6 +226,7 @@ tunnel_iface() {
 CLIENT_CONF_FILE="${DARKMESH_CLIENT_CONF:-$HOME/.config/darkmesh/transfer-client.conf}"
 [ -r "$CLIENT_CONF_FILE" ] && . "$CLIENT_CONF_FILE"
 CLIENT_APP="${CLIENT_APP:-TransferClient}"
+CLIENT_PROC="${CLIENT_PROC:-$CLIENT_APP}"
 CLIENT_CONF="${CLIENT_CONF:-$HOME/.config/$CLIENT_APP/$CLIENT_APP.ini}"
 # Read the Web UI port from the client config so the watchdog always targets the
 # live port and can never silently drift onto another local service's port again.
@@ -255,10 +256,14 @@ print("{}/{}".format(prefs.get("current_network_interface", ""), prefs.get("curr
 ' 2>/dev/null
 }
 # A preference readback alone does not prove the engine reopened its sockets.
-# Contain and restart on a changed binding; preserve the incident-owned set.
-# Limit restart attempts across supervisor restarts to one per five minutes.
+# Contain on a changed binding; application lifecycle belongs to the operator.
+# Limit repair/log attempts across supervisor restarts to one per five minutes.
 repin_only() {
   local tif="$1" ip="$2" cur expected
+  if ! pgrep -x "$CLIENT_PROC" >/dev/null 2>&1; then
+    rebind_client
+    return $?
+  fi
   if client_reachable; then
     cur="$(client_binding)"; expected="$tif/$ip"
     [ "$cur" = "$expected" ] && return 0
@@ -266,20 +271,11 @@ repin_only() {
     client_rebind_after=$((now + 300))
     persist_recovery_state
     "$VPN_GUARD" --force-unsafe >>"$LOG" 2>&1 || return 1
-    log "  changed transfer binding; restarting contained client for $expected"
-    "$DOCTOR" --fix --quit --relaunch >>"$LOG" 2>&1 || return 1
-    local attempt
-    for attempt in 1 2 3 4 5; do
-      if client_reachable && [[ "$(client_binding)" == "$expected" ]]; then
-        log "  restarted transfer client; binding verified as $expected"
-        return 0
-      fi
-      sleep 1
-    done
-    log "  transfer client restart not verified; containment retained"
+    log "  changed transfer binding; containment retained until operator restarts client for $expected"
     return 1
   else
-    rebind_client   # client/Web UI not up; doctor check (no-op if current)
+    "$VPN_GUARD" --force-unsafe >>"$LOG" 2>&1 || return 1
+    return 1 # A running but unreachable client must never be relaunched automatically.
   fi
 }
 guard_after_repin() {
@@ -308,8 +304,8 @@ rebind_client() {
   [ -n "$d" ] && [ -x "$d" ] || { log "  rebind: transfer-vpn-doctor not found — skipping"; return 0; }
   "$d" --check >/dev/null 2>&1; rc=$?
   if [ "$rc" -eq 3 ]; then
-    log "  transfer-client binding stale — rebinding (--fix --quit --relaunch)"
-    "$d" --fix --quit --relaunch >>"$LOG" 2>&1 || log "  rebind returned non-zero"
+    log "  stopped transfer-client binding stale; refreshing saved configuration without launching"
+    "$d" --fix >>"$LOG" 2>&1 || return 1
   fi
 }
 

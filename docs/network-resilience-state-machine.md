@@ -164,12 +164,17 @@ then uses the existing scoped helper. Only successful repair of that concrete
 defect clears the cooldown. Failed repairs wait five minutes between attempts;
 an intact bypass never clears a coexistence cooldown by itself.
 
+Application lifecycle belongs to the operator. The reconnect owner never opens,
+quits or relaunches the transfer client. For a stopped client, it may refresh a
+stale saved binding without launching the application. The doctor refuses that
+edit if the client starts before its running-state check.
+
 When a running transfer client's binding changes, preference readback is not
 sufficient socket-recovery evidence. The owner contains and journals the active
-set, gracefully restarts the client with the current tunnel binding, and verifies
-its API binding before ordinary guarded recovery. Restart attempts are limited
-to one per five minutes across supervisor restarts. Previously paused items stay
-outside the incident recovery set. A failed restart retains containment.
+set and waits for an operator restart with the current tunnel binding. Repair
+notifications are limited to one per five minutes across supervisor restarts.
+An unreachable running client also retains containment, without automatic
+relaunch. Previously paused items stay outside the incident recovery set.
 
 ## Healthcheck relationship
 

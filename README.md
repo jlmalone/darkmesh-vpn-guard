@@ -319,6 +319,11 @@ of version control. If the file is absent the scripts still run, against the neu
 defaults.
 
 Automatic incident recovery also requires positive trust for the current Wi-Fi.
+The reconnect watchdog never opens, quits or relaunches the transfer application.
+A closed application stays closed. It may refresh the saved binding while the
+client is stopped; a running client with a stale binding stays contained until
+the operator restarts it. Explicit setup and doctor commands remain operator actions.
+
 While connected to a network you explicitly trust, enroll its gateway identity:
 
 ```bash
