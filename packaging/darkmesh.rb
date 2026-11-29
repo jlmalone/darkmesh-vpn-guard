@@ -2,7 +2,7 @@ class Darkmesh < Formula
   desc "Self-healing Tailscale + VPN coexistence guard with port-scoped fail-closed"
   homepage "https://github.com/jlmalone/darkmesh-vpn-guard"
   url "https://github.com/jlmalone/homebrew-tap/releases/download/darkmesh-v0.1.65/darkmesh-0.1.65.tar.gz"
-  sha256 "cfc26678bfee1fc4041f9c3909e1e574010a48473d30e58c3db134ed709787ff"
+  sha256 "151501db2b2af5d86a4afdd6d2446718b51cf4d056aeac8f8c9a8d1f135e9d5b"
   license "MIT"
 
   depends_on :macos
