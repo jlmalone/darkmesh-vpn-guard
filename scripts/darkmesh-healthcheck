@@ -560,7 +560,7 @@ children = {row.get("id"): row for row in d.get("children", [])}
 jobs = {row.get("id"): row for row in d.get("scheduledJobs", [])}
 now = datetime.datetime.now(datetime.timezone.utc)
 def job_healthy(row):
-    if row.get("timedOut") is True:
+    if row.get("timedOut") is True or row.get("terminationUncertain") is True or row.get("admissionError"):
         return False
     if row.get("running") is True:
         return True
