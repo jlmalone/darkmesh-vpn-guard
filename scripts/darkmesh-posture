@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ TRANSITION_FILE = LOCK.with_name(LOCK.name + ".transition.json")
 TRANSITION_HISTORY = LOCK.with_name(LOCK.name + ".history.json")
 RECONNECT_STATE = Path(os.environ.get("DARKMESH_RECONNECT_STATE", HOME / ".config/darkmesh/reconnect-state"))
 RECONNECT_HISTORY = Path(os.environ.get("DARKMESH_RECONNECT_HISTORY", f"{RECONNECT_STATE}.history.tsv"))
+HEALTH_ACTIONS = Path(os.environ.get("DARKMESH_LOG_DIR", HOME / "Library/Logs/darkmesh")) / "actions.log"
 MAX_TRANSITION_HISTORY = 64
 ROOT = Path(__file__).resolve().parent
 HEALTH = os.environ.get("DARKMESH_HEALTHCHECK", str(ROOT / "darkmesh-healthcheck"))
@@ -337,6 +339,46 @@ def read_reconnect_history():
         if re.fullmatch(r"[0-9]{1,12}",elapsed): row["elapsedMs"]=int(elapsed)
         records[decision_id]=row
     return list(records.values())
+def read_healthcheck_history():
+    try:
+        fd=os.open(HEALTH_ACTIONS,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    except FileNotFoundError:
+        return []
+    with os.fdopen(fd,"rb") as stream:
+        info=os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Healthcheck actions must be a regular file")
+        start=max(0,info.st_size-65536)
+        stream.seek(start)
+        payload=stream.read(65536)
+    records=[]
+    offset=start
+    lines=payload.splitlines(keepends=True)
+    labels={"dns_dead":"DNS recovery","crd_wedged":"Remote desktop recovery","vpn_path":"Network recovery"}
+    states={"issued":"command-issued","ok":"reported-ok","failed":"command-failed",
+            "still-dead":"fault-still-present","gave-up":"breaker-open"}
+    for index,line in enumerate(lines):
+        position=offset
+        offset+=len(line)
+        if (start and index==0) or not line.endswith(b"\n"):
+            continue
+        match=re.fullmatch(
+            rb"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z) fault=([a-z_]+) "
+            rb"rung=([a-z0-9-]{1,16}) verb=([a-z0-9-]{1,32}) result=([a-z-]+) breaker=(open|closed)\n",line,
+        )
+        if not match:
+            continue
+        started,fault,rung,verb,result,breaker=(value.decode("ascii") for value in match.groups())
+        if fault not in labels or result not in states:
+            continue
+        row={"decisionId":str(uuid.uuid5(uuid.NAMESPACE_OID,f"{info.st_dev}:{info.st_ino}:{position}:{line.hex()}")),
+             "profile":labels[fault],"state":states[result],"startedAt":started,
+             "reason":f"{verb} · rung {rung} · breaker {breaker}"}
+        if rung=="recovered":
+            row.update(state="fault-observed-recovered",reason="Healthcheck reported recovery")
+        records.append(row)
+    return records[-MAX_TRANSITION_HISTORY:]
+
 def history():
     current=transition_status()
     try:
@@ -350,9 +392,14 @@ def history():
         if not current.get("decisionId"):
             records=(records+[current])[-MAX_TRANSITION_HISTORY:]
     try:
-        records=sorted(records+read_reconnect_history(),key=lambda row: str(row.get("startedAt","")))[-MAX_TRANSITION_HISTORY:]
+        records+=read_reconnect_history()
     except (OSError, ValueError):
         available=False
+    try:
+        records+=read_healthcheck_history()
+    except (OSError, ValueError):
+        available=False
+    records=sorted(records,key=lambda row: str(row.get("startedAt","")))[-MAX_TRANSITION_HISTORY:]
     emit({"schema":1,"kind":"darkmesh-posture-history","historyAvailable":available,"transitions":records})
 def write_json_document(path, data):
     path.parent.mkdir(parents=True,exist_ok=True)
