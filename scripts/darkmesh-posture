@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 HOME = Path(os.environ.get("HOME", str(Path.home())))
@@ -20,6 +21,8 @@ PEERS = Path(os.environ.get("DARKMESH_POSTURE_PEERS", HOME / ".config/darkmesh/p
 PROTECT_TAILSCALE = Path(os.environ.get("DARKMESH_PROTECT_TAILSCALE_FILE", HOME / ".config/darkmesh/protect-tailscale"))
 LOCK = Path(os.environ.get("DARKMESH_POSTURE_LOCK", HOME / ".config/darkmesh/posture.apply.lock"))
 TRANSITION_FILE = LOCK.with_name(LOCK.name + ".transition.json")
+TRANSITION_HISTORY = LOCK.with_name(LOCK.name + ".history.json")
+MAX_TRANSITION_HISTORY = 64
 ROOT = Path(__file__).resolve().parent
 HEALTH = os.environ.get("DARKMESH_HEALTHCHECK", str(ROOT / "darkmesh-healthcheck"))
 UP = os.environ.get("DARKMESH_UP", str(ROOT / "darkmesh-up"))
@@ -244,7 +247,13 @@ def read_enforced():
     try: return read_policy().get("profile")
     except (OSError, ValueError): return None
 def invoke(name, argv, evidence):
-    result=run(argv,APPLY_DEADLINE); evidence.append({"step":name,"command":Path(argv[0]).name,"ok":result["ok"],"code":result["code"],"detail":(result["stderr"] or result["stdout"])[:200]}); return result["ok"]
+    started_at=now()
+    started=time.monotonic()
+    result=run(argv,APPLY_DEADLINE)
+    evidence.append({"step":name,"command":Path(argv[0]).name,"ok":result["ok"],"code":result["code"],
+                     "startedAt":started_at,"elapsedMs":int((time.monotonic()-started)*1000),
+                     "detail":(result["stderr"] or result["stdout"])[:200]})
+    return result["ok"]
 def ssh_reachability():
     values=[remote_report(row.get("sshTarget"),row.get("remoteDarkmeshPath",REMOTE_DARKMESH)) for row in peers_config() if row.get("sshTarget")]
     return any(value.get("available") for value in values) if values else None
@@ -267,6 +276,50 @@ def read_transition():
     except (OSError,ValueError): return {}
 def write_transition(data):
     write_json_document(TRANSITION_FILE, data)
+    record_transition_history(data)
+def read_transition_history():
+    try:
+        with TRANSITION_HISTORY.open("rb") as stream:
+            payload=stream.read(262145)
+    except FileNotFoundError:
+        return []
+    if len(payload)>262144:
+        raise ValueError("Posture history exceeds capacity")
+    document=json.loads(payload)
+    if not isinstance(document,dict) or document.get("schema")!=1:
+        raise ValueError("Invalid posture history schema")
+    records=document.get("transitions")
+    if not isinstance(records,list) or len(records)>MAX_TRANSITION_HISTORY or not all(isinstance(row,dict) for row in records):
+        raise ValueError("Invalid posture history records")
+    return records
+def merge_transition_history(records,data):
+    run_id=data.get("decisionId")
+    if not run_id:
+        return records
+    summary={key:data[key] for key in (
+        "decisionId","profile","previousProfile","state","targetGeneration","startedAt",
+        "finishedAt","elapsedMs","reason","actions",
+    ) if key in data}
+    return ([row for row in records if row.get("decisionId")!=run_id]+[summary])[-MAX_TRANSITION_HISTORY:]
+def record_transition_history(data):
+    try:
+        records=merge_transition_history(read_transition_history(),data)
+        write_json_document(TRANSITION_HISTORY,{"schema":1,"transitions":records})
+    except (OSError, ValueError):
+        print("Posture history unavailable; current transition record was preserved",file=sys.stderr)
+def history():
+    current=transition_status()
+    try:
+        records=read_transition_history()
+        available=True
+    except (OSError, ValueError):
+        records=[]
+        available=False
+    if current:
+        records=merge_transition_history(records,current)
+        if not current.get("decisionId"):
+            records=(records+[current])[-MAX_TRANSITION_HISTORY:]
+    emit({"schema":1,"kind":"darkmesh-posture-history","historyAvailable":available,"transitions":records})
 def write_json_document(path, data):
     path.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w",dir=path.parent,delete=False) as stream:
@@ -314,18 +367,29 @@ def apply(profile_id, replace_host_policy=False):
             previous==STRICT_PROFILE or
             (prior.get("state") in ("applying","degraded") and prior.get("strictCleanupRequired") is True)
         )
+        generation=policy.get("generation",0)
+        if type(generation) is not int or generation<0: raise ValueError("Invalid posture generation")
+        began=time.monotonic()
         record={"schema":1,"profile":profile_id,"previousProfile":previous,"state":"applying",
+                "decisionId":str(uuid.uuid4()),"targetGeneration":generation+1,"reason":"apply-request",
                 "startedAt":now(),"strictCleanupRequired":leaving_strict}
         replace=host_policy_conflict(p,policy)
         if replace and not replace_host_policy:
             emit({"schema":2,"kind":"darkmesh-posture-apply","profile":profile_id,"applied":False,"reason":"host-policy-conflict","requiredByHost":"tailscale","rollback":{"attempted":False,"reason":"no-action-taken"}},4)
+        if prior.get("state")=="applying" and prior.get("decisionId"):
+            record_transition_history({**prior,"state":"interrupted","reason":"apply-lock-recovered"})
         write_transition(record)
         write_policy(policy, profile_id, enforce=True, replace_host_policy=replace)
         if replace:
             evidence.append({"step":"replace-host-policy","ok":True,"detail":"explicit apply replaced host Tailscale requirement"})
         transition=p["transition"]; initial_ssh=ssh_reachability() if transition.get("vpn")=="attempt-with-rollback" else None
+        def finish(state, reason):
+            actions=[{key:action[key] for key in ("step","ok","code","startedAt","elapsedMs") if key in action}
+                     for action in evidence]
+            write_transition({**record,"state":state,"reason":reason,"finishedAt":now(),
+                              "elapsedMs":int((time.monotonic()-began)*1000),"actions":actions})
         def failed(reason, post=None):
-            write_transition({**record,"state":"degraded","reason":reason,"finishedAt":now()})
+            finish("degraded",reason)
             current=post if post is not None else observed()
             emit({"schema":2,"kind":"darkmesh-posture-apply","profile":profile_id,"applied":True,"converged":False,"reason":reason,"initial":initial,"postcondition":current,"assessment":assess(p,current),"actions":evidence,"rollback":{"attempted":False,"reason":"policy-persists"}},3)
         if profile_id==STRICT_PROFILE:
@@ -355,7 +419,7 @@ def apply(profile_id, replace_host_policy=False):
             invoke("protect-higher-priority-path",[PANIC],evidence)
             failed("higher-priority-regression")
         if final["severity"] in ("red","gray") or (profile_id==STRICT_PROFILE and final["state"]=="blocked"): failed("postcondition-failed",post)
-        write_transition({**record,"state":"converged","finishedAt":now()})
+        finish("converged","postconditions-met")
         emit({"schema":2,"kind":"darkmesh-posture-apply","profile":profile_id,"applied":True,"converged":True,"initial":initial,"postcondition":post,"assessment":final,"actions":evidence,"rollback":{"attempted":False,"reason":"policy-persists"}})
     finally:
         os.close(handle)
@@ -411,9 +475,10 @@ def main():
     if command=="topology" and len(args) in (1,2): topology()
     if command=="probe" and len(args) in (1,2): probe()
     if command=="report" and len(args) in (1,2): report()
+    if command=="history" and args[1:] in ([],["--json"]): history()
     if command=="apply":
         replace_host_policy="--replace-host-policy" in args[1:]
         apply_args=[arg for arg in args[1:] if arg!="--replace-host-policy"]
         if len(apply_args)<=1: apply(apply_args[0] if apply_args else None,replace_host_policy)
-    print("Usage: darkmesh posture {profiles|show|set <id>|host-protection <on|off|default>|topology|probe|report|apply [id]} [--json]",file=sys.stderr); raise SystemExit(2)
+    print("Usage: darkmesh posture {profiles|show|set <id>|host-protection <on|off|default>|topology|probe|report|history|apply [id]} [--json]",file=sys.stderr); raise SystemExit(2)
 if __name__=="__main__": main()
