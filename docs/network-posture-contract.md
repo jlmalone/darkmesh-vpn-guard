@@ -25,11 +25,14 @@ darkmesh posture report --json             # combined local read-only peer repor
 darkmesh posture apply                 # explicit live transition only
 ```
 
-`set` records a selection in the untracked mode-0600 file
-`~/.config/darkmesh/posture.json`. It never touches a network service or changes
-the continuously enforced posture. `apply` is deliberately separate. Each
-apply also records the enforced profile in the mode-0600
-`~/.config/darkmesh/posture-enforced.json`. After the transfer containment
+`set` records the selected profile in the untracked mode-0600
+`~/.config/darkmesh/posture-enforced.json`, alongside the enforced profile.
+It leaves the enforced profile and its generation unchanged. Legacy selections in
+`posture.json` remain readable until the combined document records a selection.
+A changed selection refreshes the policy document, so the next PF observation
+must match the new document before apply can proceed.
+`apply` replaces the selected and enforced profiles together and advances the
+policy generation under the same lock. After the transfer containment
 preflight, apply records the new policy before attempting network changes. A
 connection or convergence failure leaves that policy active and reports its
 unmet requirements. A rejected selection or failed preflight leaves the old

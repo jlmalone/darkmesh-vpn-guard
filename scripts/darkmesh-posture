@@ -197,21 +197,38 @@ def assess(p, obs, ssh=None):
     elif any(value is not True for value in preferred.values()): severity,state,reason="yellow","degraded","preferred-unavailable"
     else: severity,state,reason="green","healthy","profile-satisfied"
     return {"severity":severity,"state":state,"reason":reason,"required":required,"preferred":preferred,"forbidden":forbidden}
-def read_desired():
+def policy_summary():
+    try:
+        policy=read_policy()
+        return selected_profile(policy),policy.get("profile"),policy.get("generation")
+    except (OSError, ValueError): return None,None,None
+def read_policy():
+    try: value=json.loads(ENFORCED_CONFIG.read_text())
+    except FileNotFoundError: return {}
+    if not isinstance(value,dict) or value.get("schema")!=1:
+        raise ValueError("Invalid enforced posture document")
+    return value
+def selected_profile(policy):
+    if "selectedProfile" in policy: return policy["selectedProfile"]
     try: return json.loads(CONFIG.read_text()).get("profile")
-    except Exception: return None
+    except (AttributeError, OSError, ValueError): return None
 def host_protects_tailscale():
     try: return PROTECT_TAILSCALE.read_text().strip().lower() in ("on","yes","1","true")
     except Exception: return False
 def host_policy_conflict(profile):
     return host_protects_tailscale() and profile.get("required",{}).get("tailscale") is not True
-def write_desired(profile_id):
-    CONFIG.parent.mkdir(parents=True,exist_ok=True); temp=CONFIG.with_name(CONFIG.name+f".tmp.{os.getpid()}"); temp.write_text(json.dumps({"schema":2,"profile":profile_id,"selectedAt":now()},separators=(",",":"))+"\n"); os.chmod(temp,0o600); temp.replace(CONFIG)
-def write_enforced(profile_id):
-    ENFORCED_CONFIG.parent.mkdir(parents=True,exist_ok=True); temp=ENFORCED_CONFIG.with_name(ENFORCED_CONFIG.name+f".tmp.{os.getpid()}"); temp.write_text(json.dumps({"schema":1,"profile":profile_id,"appliedAt":now()},separators=(",",":"))+"\n"); os.chmod(temp,0o600); temp.replace(ENFORCED_CONFIG)
+def write_policy(policy, profile_id, enforce):
+    generation=policy.get("generation",0)
+    if type(generation) is not int or generation<0: raise ValueError("Invalid posture generation")
+    if not enforce and policy.get("selectedProfile")==profile_id: return
+    selected={"schema":1,"profile":policy.get("profile"),"generation":generation,
+              **policy,"selectedProfile":profile_id,"selectedAt":now()}
+    if enforce:
+        selected.update(profile=profile_id, appliedAt=now(), generation=generation+1)
+    write_json_document(ENFORCED_CONFIG, selected)
 def read_enforced():
-    try: return json.loads(ENFORCED_CONFIG.read_text()).get("profile")
-    except Exception: return None
+    try: return read_policy().get("profile")
+    except (OSError, ValueError): return None
 def invoke(name, argv, evidence):
     result=run(argv,APPLY_DEADLINE); evidence.append({"step":name,"command":Path(argv[0]).name,"ok":result["ok"],"code":result["code"],"detail":(result["stderr"] or result["stdout"])[:200]}); return result["ok"]
 def ssh_reachability():
@@ -235,14 +252,17 @@ def read_transition():
         return data if isinstance(data,dict) else {}
     except (OSError,ValueError): return {}
 def write_transition(data):
-    with tempfile.NamedTemporaryFile(mode="w",dir=TRANSITION_FILE.parent,delete=False) as stream:
+    write_json_document(TRANSITION_FILE, data)
+def write_json_document(path, data):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w",dir=path.parent,delete=False) as stream:
         temp=Path(stream.name)
         try:
             json.dump(data,stream,separators=(",",":"))
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-            temp.replace(TRANSITION_FILE)
+            temp.replace(path)
         finally:
             temp.unlink(missing_ok=True)
 def transition_status():
@@ -260,14 +280,16 @@ def transition_status():
         return {**data,"state":"interrupted"}
     return data or None
 def apply(profile_id, replace_host_policy=False):
-    p=get_profile(profile_id)
-    if not p: emit({"schema":2,"kind":"darkmesh-posture-apply","applied":False,"reason":"unknown-profile"},2)
-    if host_policy_conflict(p) and not replace_host_policy: emit({"schema":2,"kind":"darkmesh-posture-apply","profile":profile_id,"applied":False,"reason":"host-policy-conflict","requiredByHost":"tailscale","rollback":{"attempted":False,"reason":"no-action-taken"}},4)
-    if p["transition"].get("apply")=="refuse": emit({"schema":2,"kind":"darkmesh-posture-apply","profile":profile_id,"applied":False,"reason":"capability-unavailable","requiredCapability":"machine-wide-kill-switch","capabilities":p.get("capabilities",{}),"rollback":{"attempted":False,"reason":"no-action-taken"}},4)
     handle=acquire_lock()
     if handle is None: emit({"schema":2,"kind":"darkmesh-posture-apply","profile":profile_id,"applied":False,"reason":"apply-in-progress","rollback":{"attempted":False,"reason":"no-action-taken"}},5)
     try:
-        previous=read_enforced(); initial=observed(); initial["vpnIntent"]=Path(os.environ.get("DARKMESH_VPN_DESIRED", HOME / ".config/darkmesh/vpn-desired")).read_text().strip() if Path(os.environ.get("DARKMESH_VPN_DESIRED", HOME / ".config/darkmesh/vpn-desired")).exists() else None
+        policy=read_policy()
+        if profile_id is None: profile_id=selected_profile(policy)
+        p=get_profile(profile_id)
+        if not p: emit({"schema":2,"kind":"darkmesh-posture-apply","applied":False,"reason":"unknown-profile"},2)
+        if host_policy_conflict(p) and not replace_host_policy: emit({"schema":2,"kind":"darkmesh-posture-apply","profile":profile_id,"applied":False,"reason":"host-policy-conflict","requiredByHost":"tailscale","rollback":{"attempted":False,"reason":"no-action-taken"}},4)
+        if p["transition"].get("apply")=="refuse": emit({"schema":2,"kind":"darkmesh-posture-apply","profile":profile_id,"applied":False,"reason":"capability-unavailable","requiredCapability":"machine-wide-kill-switch","capabilities":p.get("capabilities",{}),"rollback":{"attempted":False,"reason":"no-action-taken"}},4)
+        previous=policy.get("profile"); initial=observed(); initial["vpnIntent"]=Path(os.environ.get("DARKMESH_VPN_DESIRED", HOME / ".config/darkmesh/vpn-desired")).read_text().strip() if Path(os.environ.get("DARKMESH_VPN_DESIRED", HOME / ".config/darkmesh/vpn-desired")).exists() else None
         if initial.get("fresh") is not True or initial.get("transferSafety") is not True: emit({"schema":2,"kind":"darkmesh-posture-apply","profile":profile_id,"applied":False,"reason":"fresh-transfer-containment-required","initial":initial,"rollback":{"attempted":False,"reason":"preflight-failed"}},3)
         if profile_id==STRICT_PROFILE and vpn_get("allowlan")!="false": emit({"schema":2,"kind":"darkmesh-posture-apply","profile":profile_id,"applied":False,"reason":"disable-local-network-access-in-expressvpn-first","rollback":{"attempted":False,"reason":"preflight-failed"}},3)
         # Apply changes policy immediately. Failed convergence leaves that
@@ -280,12 +302,15 @@ def apply(profile_id, replace_host_policy=False):
         )
         record={"schema":1,"profile":profile_id,"previousProfile":previous,"state":"applying",
                 "startedAt":now(),"strictCleanupRequired":leaving_strict}
+        replace=host_policy_conflict(p)
+        if replace and not replace_host_policy:
+            emit({"schema":2,"kind":"darkmesh-posture-apply","profile":profile_id,"applied":False,"reason":"host-policy-conflict","requiredByHost":"tailscale","rollback":{"attempted":False,"reason":"no-action-taken"}},4)
         write_transition(record)
-        if host_policy_conflict(p):
+        if replace:
             temp=PROTECT_TAILSCALE.with_name(PROTECT_TAILSCALE.name+f".tmp.{os.getpid()}")
             temp.write_text("off\n"); os.chmod(temp,0o600); temp.replace(PROTECT_TAILSCALE)
             evidence.append({"step":"replace-host-policy","ok":True,"detail":"explicit apply replaced host Tailscale requirement"})
-        write_desired(profile_id); write_enforced(profile_id)
+        write_policy(policy, profile_id, enforce=True)
         transition=p["transition"]; initial_ssh=ssh_reachability() if transition.get("vpn")=="attempt-with-rollback" else None
         def failed(reason, post=None):
             write_transition({**record,"state":"degraded","reason":reason,"finishedAt":now()})
@@ -323,9 +348,9 @@ def apply(profile_id, replace_host_policy=False):
     finally:
         os.close(handle)
 def show():
-    desired=read_desired(); enforced=read_enforced(); p=get_profile(enforced); obs=observed(); emit({"schema":2,"kind":"darkmesh-posture","desiredProfile":desired,"enforcedProfile":enforced,"profile":p,"observed":obs,"transition":transition_status(),"assessment":assess(p,obs) if p else {"severity":"gray","state":"unavailable","reason":"profile-unselected","required":{},"preferred":{},"forbidden":{}}})
+    desired,enforced,generation=policy_summary(); p=get_profile(enforced); obs=observed(); emit({"schema":2,"kind":"darkmesh-posture","desiredProfile":desired,"enforcedProfile":enforced,"policyGeneration":generation,"profile":p,"observed":obs,"transition":transition_status(),"assessment":assess(p,obs) if p else {"severity":"gray","state":"unavailable","reason":"profile-unselected","required":{},"preferred":{},"forbidden":{}}})
 def report():
-    desired=read_desired(); enforced=read_enforced(); p=get_profile(enforced); obs=observed(); ts=tailscale_status()
+    desired,enforced,generation=policy_summary(); p=get_profile(enforced); obs=observed(); ts=tailscale_status()
     audit=run([AUDIT,"--json"],max(12,PROBE_TIMEOUT+2)); doctor=run([DOCTOR,"--check"],max(12,PROBE_TIMEOUT+2))
     def check(result, parse_json=False):
         value={"ok":result["ok"],"code":result["code"],"stdout":result["stdout"][:4096],"stderr":result["stderr"][:1024]}
@@ -335,7 +360,7 @@ def report():
         return value
     transfer=check(doctor); detail=f"{transfer['stdout']}\n{transfer['stderr']}".lower()
     transfer["state"]="ready" if transfer["ok"] else ("unconfigured" if "missing:" in detail or "not configured" in detail else "blocked")
-    emit({"schema":2,"kind":"darkmesh-posture-report","generatedAt":now(),"desiredProfile":desired,"enforcedProfile":enforced,"observed":obs,"transition":transition_status(),"assessment":assess(p,obs) if p else {"severity":"gray","state":"unavailable","reason":"profile-unselected","required":{},"preferred":{},"forbidden":{}},"tailscale":{"backend":ts.get("backend"),"selfOnline":ts.get("selfOnline"),"warnings":ts.get("healthWarnings",[])},"audit":check(audit,True),"transferReadiness":transfer})
+    emit({"schema":2,"kind":"darkmesh-posture-report","generatedAt":now(),"desiredProfile":desired,"enforcedProfile":enforced,"policyGeneration":generation,"observed":obs,"transition":transition_status(),"assessment":assess(p,obs) if p else {"severity":"gray","state":"unavailable","reason":"profile-unselected","required":{},"preferred":{},"forbidden":{}},"tailscale":{"backend":ts.get("backend"),"selfOnline":ts.get("selfOnline"),"warnings":ts.get("healthWarnings",[])},"audit":check(audit,True),"transferReadiness":transfer})
 def health():
     result=run([HEALTH], max(PROBE_TIMEOUT, 12))
     if not result["ok"]: emit({"schema":2,"kind":"darkmesh-posture-health","available":False,"reason":result["stderr"] or "healthcheck-failed"},1)
@@ -348,8 +373,14 @@ def main():
     if command=="set" and len(args)==2:
         profile=get_profile(args[1])
         if not profile: emit({"schema":2,"kind":"darkmesh-posture-selection","applied":False,"reason":"unknown-profile"},2)
-        if host_policy_conflict(profile): emit({"schema":2,"kind":"darkmesh-posture-selection","profile":args[1],"applied":False,"reason":"host-policy-conflict","requiredByHost":"tailscale"},4)
-        write_desired(args[1]); emit({"schema":2,"kind":"darkmesh-posture-selection","profile":args[1],"applied":False,"reason":"desired-recorded"})
+        handle=acquire_lock()
+        if handle is None: emit({"schema":2,"kind":"darkmesh-posture-selection","applied":False,"reason":"apply-in-progress"},5)
+        try:
+            if host_policy_conflict(profile): emit({"schema":2,"kind":"darkmesh-posture-selection","profile":args[1],"applied":False,"reason":"host-policy-conflict","requiredByHost":"tailscale"},4)
+            write_policy(read_policy(), args[1], enforce=False)
+        finally:
+            os.close(handle)
+        emit({"schema":2,"kind":"darkmesh-posture-selection","profile":args[1],"applied":False,"reason":"desired-recorded"})
     if command=="show" and len(args) in (1,2): show()
     if command=="health" and len(args) in (1,2): health()
     if command=="topology" and len(args) in (1,2): topology()
@@ -358,6 +389,6 @@ def main():
     if command=="apply":
         replace_host_policy="--replace-host-policy" in args[1:]
         apply_args=[arg for arg in args[1:] if arg!="--replace-host-policy"]
-        if len(apply_args)<=1: apply(apply_args[0] if apply_args else read_desired(),replace_host_policy)
+        if len(apply_args)<=1: apply(apply_args[0] if apply_args else None,replace_host_policy)
     print("Usage: darkmesh posture {profiles|show|set <id>|topology|probe|report|apply [id]} [--json]",file=sys.stderr); raise SystemExit(2)
 if __name__=="__main__": main()
