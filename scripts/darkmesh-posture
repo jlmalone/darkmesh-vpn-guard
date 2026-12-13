@@ -122,6 +122,7 @@ def observed():
                         and 0 <= authored-checked.timestamp() <= 120):
                     containment=pf["pf_kill_active"]
                     value["transferProtectionCheckedAt"]=pf["checked_at"]
+                    value["transferProtectionPolicyGeneration"]=generation
             except (AttributeError, KeyError, TypeError, ValueError):
                 pass
         value.update({"available":True,"fresh":age <= limit,"reason":"ok" if age <= limit else "status-stale","ageSeconds":round(age,3),"maxAgeSeconds":limit,"statusSchema":data.get("schema"),"internet":internet,"systemDns":system_dns,"vpn":data.get("vpn_state")=="Connected","vpnState":data.get("vpn_state"),"tailscale":data.get("tailscale_ok"),"transferSafety":True if containment is not None and pf.get("pf_anchor_evaluated") is True else None,"transferProtectionBlocked":containment,"verdict":data.get("verdict")})
