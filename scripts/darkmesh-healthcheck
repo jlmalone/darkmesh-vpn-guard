@@ -16,6 +16,7 @@ INFRA_STATUS="${DARKMESH_INFRA_STATUS:-$HOME/Library/Application Support/ServerM
 DESIRED_FILE="${DARKMESH_VPN_DESIRED:-$HOME/.config/darkmesh/vpn-desired}"
 CRD_REQUIRED_FILE="${DARKMESH_CRD_REQUIRED_FILE:-$HOME/.config/darkmesh/crd-required}"
 ENFORCED_POSTURE_FILE="${DARKMESH_ENFORCED_POSTURE_FILE:-$HOME/.config/darkmesh/posture-enforced.json}"
+MACHINE_ID_FILE="${DARKMESH_MACHINE_ID_FILE:-$HOME/.config/darkmesh/machine-id}"
 DNS_OVERRIDE_JOURNAL="${DARKMESH_DNS_OVERRIDE_JOURNAL:-/Library/darkmesh/state/dns-override.state}"
 DNS_RESTORE_FAILURE_MARKER="${DARKMESH_DNS_RESTORE_FAILURE_MARKER:-$HOME/.config/darkmesh/dns-restore-failed}"
 LOG_DIR="${DARKMESH_LOG_DIR:-$HOME/Library/Logs/darkmesh}"
@@ -623,9 +624,18 @@ status_json() {
   fi
   reconnect="$(valid_json_or_null "$RECONNECT_SIDECAR")"; pf="$(validated_pf_sidecar)"
   [[ "$WATCH" == yes ]] && breakers="$(breaker_json)"
+  local schema=4 machine_identity="" machine_field=""
+  if [[ -f "$MACHINE_ID_FILE" && ! -L "$MACHINE_ID_FILE" ]]; then
+    IFS= read -r -n 37 machine_identity < "$MACHINE_ID_FILE" || true
+    if [[ "$machine_identity" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+      schema=5
+      machine_field="\"machine_id\": \"$machine_identity\","
+    fi
+  fi
   cat <<EOF
 {
-  "schema": 4,
+  "schema": $schema,
+  $machine_field
   "timestamp": "$(now_iso)",
   "max_age_seconds": $STATUS_MAX_AGE,
   "vpn_state": "$(json_escape "$state")",

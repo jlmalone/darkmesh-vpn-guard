@@ -51,6 +51,12 @@ helper records and restores the exact prior DNS configuration on network change.
 Per-fault circuit breakers stop repeated remedies and surface one alert instead
 of thrashing. Status schema 4 is written to `/tmp/darkmesh-status.json` and
 publishes a 60-second freshness limit.
+An operator can enroll a stable observation identity by putting the machine's
+canonical lowercase UUID on the first line of the private
+`~/.config/darkmesh/machine-id` file. Use the same assigned UUID as the
+machine's Sietch catalog origin. With a valid ID, the healthcheck publishes
+schema 5 with `machine_id`. Enable enrollment only with a schema 5 consumer.
+Machines without a valid enrollment continue to publish schema 4.
 
 The healthcheck emits progress at the start of every tick. The signed infrastructure
 supervisor treats 90 seconds without progress as a hung whole tick, escalates from
