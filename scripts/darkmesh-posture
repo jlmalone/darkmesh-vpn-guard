@@ -596,7 +596,7 @@ def apply(profile_id, replace_host_policy=False):
     finally:
         os.close(handle)
 def show():
-    desired,enforced,generation=policy_summary(); p=get_profile(enforced); obs=observed(); emit({"schema":2,"kind":"darkmesh-posture","desiredProfile":desired,"enforcedProfile":enforced,"policyGeneration":generation,"profile":p,"observed":obs,"transition":transition_status(),"assessment":assess(p,obs) if p else {"severity":"gray","state":"unavailable","reason":"profile-unselected","required":{},"preferred":{},"forbidden":{}}})
+    desired,enforced,generation=policy_summary(); p=get_profile(enforced); obs=observed(); emit({"schema":2,"kind":"darkmesh-posture","generatedAt":now(),"desiredProfile":desired,"enforcedProfile":enforced,"policyGeneration":generation,"profile":p,"observed":obs,"transition":transition_status(),"assessment":assess(p,obs) if p else {"severity":"gray","state":"unavailable","reason":"profile-unselected","required":{},"preferred":{},"forbidden":{}}})
 def report():
     desired,enforced,generation=policy_summary(); p=get_profile(enforced); obs=observed(); ts=tailscale_status()
     audit=run([AUDIT,"--json"],max(12,PROBE_TIMEOUT+2)); doctor=run([DOCTOR,"--check"],max(12,PROBE_TIMEOUT+2))
