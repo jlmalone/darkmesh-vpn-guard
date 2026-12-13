@@ -6,7 +6,6 @@ set -uo pipefail
 BIN_DIR="${BIN_DIR:-$(cd "$(dirname "$0")" 2>/dev/null && pwd)}"
 STATUS_FILE="${DARKMESH_STATUS_FILE:-/tmp/darkmesh-status.json}"
 BREAKER_FILE="${DARKMESH_BREAKER_FILE:-$HOME/.config/darkmesh/breakers.json}"
-PF_SIDECAR="${DARKMESH_PF_SIDECAR:-/tmp/darkmesh-pf.json}"
 INFRA_STATUS="${DARKMESH_INFRA_STATUS:-$HOME/Library/Application Support/ServerMonitor/infrastructure-agent-status.json}"
 ROOT_HELPER=/Library/darkmesh/bin/darkmesh-root-helper
 EXPRESSVPN_CTL="${EXPRESSVPN_CTL:-/Applications/ExpressVPN.app/Contents/MacOS/expressvpnctl}"
@@ -198,10 +197,30 @@ else
   record status false "status missing"
 fi
 
-if [[ -f "$PF_SIDECAR" ]] && grep -qE '"pf_anchor_evaluated"[[:space:]]*:[[:space:]]*true' "$PF_SIDECAR"; then
-  record pf true "PF kill-switch wired"
+if /usr/bin/python3 - "$STATUS_FILE" "$ENFORCED_POSTURE_FILE" <<'PY' 2>/dev/null
+import datetime, hashlib, json, sys, time
+from pathlib import Path
+
+data = json.loads(Path(sys.argv[1]).read_text())["pf"]
+try:
+    generation = hashlib.sha256(Path(sys.argv[2]).read_bytes()).hexdigest()
+except FileNotFoundError:
+    generation = "unselected"
+checked = datetime.datetime.fromisoformat(data["checked_at"].replace("Z", "+00:00"))
+valid = (
+    checked.tzinfo is not None
+    and 0 <= time.time() - checked.timestamp() <= 120
+    and data.get("healthcheck_validated") is True
+    and data.get("policy_generation") == generation
+    and data.get("pf_anchor_evaluated") is True
+    and type(data.get("pf_kill_active")) is bool
+)
+raise SystemExit(0 if valid else 1)
+PY
+then
+  record pf true "PF hook and rule state confirmed by fresh readback"
 else
-  record pf false "PF kill-switch not confirmed wired"
+  record pf false "PF hook or rule state unverified"
 fi
 
 if [[ "$JSON" == yes ]]; then

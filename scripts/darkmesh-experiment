@@ -39,6 +39,7 @@ LOCK_DIR="${DARKMESH_EXPERIMENT_LOCK:-${TMPDIR:-/tmp}/darkmesh-experiment.lock}"
 VPN_INTENT="${DARKMESH_VPN_INTENT:-$HOME/.config/darkmesh/vpn-desired}"
 TRANSFER_INTENT="${DARKMESH_TRANSFER_INTENT:-$HOME/.config/darkmesh/transfer-desired}"
 PF_SIDECAR="${DARKMESH_PF_SIDECAR:-/tmp/darkmesh-pf.json}"
+ENFORCED_POSTURE_FILE="${DARKMESH_ENFORCED_POSTURE_FILE:-$HOME/.config/darkmesh/posture-enforced.json}"
 PF_SIDECAR_MAX_AGE="${DARKMESH_EXPERIMENT_PF_MAX_AGE:-120}"
 SPLIT_RESTORE_MAX="${DARKMESH_EXPERIMENT_SPLIT_RESTORE_MAX:-30}"
 
@@ -392,16 +393,28 @@ tcp22_ok() { "$NC_CMD" -G 8 -z "$1" 22 >/dev/null 2>&1; }
 ssh_ok() {
   "$SSH_CMD" -o BatchMode=yes -o ConnectTimeout=10 "$1" 'nice -n 19 true' >/dev/null 2>&1
 }
-pf_sidecar_enforced() {
-  /usr/bin/python3 - "$PF_SIDECAR" "$PF_SIDECAR_MAX_AGE" <<'PY' 2>/dev/null
-import datetime, json, os, sys, time
+pf_enforced() {
+  "$SUDO" -n "$PFCTL" -s info 2>/dev/null | grep 'Status: Enabled' >/dev/null || return 1
+  /usr/bin/python3 - "$PF_SIDECAR" "$PF_SIDECAR_MAX_AGE" "$ENFORCED_POSTURE_FILE" <<'PY' 2>/dev/null
+import datetime, hashlib, json, os, sys, time
+from pathlib import Path
+
 path, max_age = sys.argv[1], int(sys.argv[2])
-data = json.load(open(path))
+data = json.loads(Path(path).read_text())
+try:
+    generation = hashlib.sha256(Path(sys.argv[3]).read_bytes()).hexdigest()
+except FileNotFoundError:
+    generation = "unselected"
 checked = datetime.datetime.fromisoformat(
-    data["checked_at"].replace("Z", "+00:00")).timestamp()
-age = max(0, time.time() - checked, time.time() - os.path.getmtime(path))
+    data["checked_at"].replace("Z", "+00:00"))
+now = time.time()
 valid = (
-    age <= max_age
+    checked.tzinfo is not None
+    and 0 <= now - checked.timestamp() <= min(max_age, 120)
+    and 0 <= now - os.path.getmtime(path) <= min(max_age, 120)
+    and data.get("policy_generation") == generation
+    and data.get("evidence_reason") == "confirmed"
+    and data.get("operation_succeeded") is not False
     and data.get("pf_enabled") is True
     and data.get("pf_anchor") == "com.apple/vpn-guard"
     and data.get("pf_anchor_evaluated") is True
@@ -409,11 +422,6 @@ valid = (
 )
 raise SystemExit(0 if valid else 1)
 PY
-}
-pf_enforced() {
-  "$SUDO" -n "$PFCTL" -s info 2>/dev/null | grep 'Status: Enabled' >/dev/null || return 1
-  "$SUDO" -n "$PFCTL" -a com.apple/vpn-guard -sr 2>/dev/null | grep -E 'block|drop' >/dev/null \
-    || pf_sidecar_enforced
 }
 extension_ready() {
   "$SYSTEMEXTENSIONSCTL" list 2>/dev/null |

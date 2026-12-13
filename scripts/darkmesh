@@ -49,7 +49,8 @@ EOF
     f="${DARKMESH_STATUS_FILE:-/tmp/darkmesh-status.json}"
     if [ -r "$f" ]; then
       python3 - "$f" <<'PY'
-import datetime,json,os,sys,time
+import datetime,hashlib,json,os,sys,time
+from pathlib import Path
 try:
     d=json.load(open(sys.argv[1]))
     authored=datetime.datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
@@ -61,10 +62,24 @@ limit=d.get("max_age_seconds",60)
 if age > limit:
     print("verdict=STALE age=%.1fh last=%s@%s" % (age/3600, d.get("verdict","?"), d.get("timestamp","?")))
     raise SystemExit(3)
-pf=(d.get("pf") or {})
+pf_wired=None
+try:
+    pf=d["pf"]
+    posture=Path(os.environ.get("DARKMESH_ENFORCED_POSTURE_FILE", str(Path.home()/".config/darkmesh/posture-enforced.json")))
+    try:
+        generation=hashlib.sha256(posture.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        generation="unselected"
+    checked=datetime.datetime.fromisoformat(pf["checked_at"].replace("Z","+00:00"))
+    if (checked.tzinfo is not None and 0 <= time.time()-checked.timestamp() <= 120
+            and pf.get("healthcheck_validated") is True and pf.get("policy_generation")==generation
+            and pf.get("pf_anchor_evaluated") is True and type(pf.get("pf_kill_active")) is bool):
+        pf_wired=True
+except (AttributeError, KeyError, OSError, TypeError, ValueError):
+    pass
 print("verdict=%s vpn=%s internet=%s dns=%s tailscale=%s pf_wired=%s" % (
   d.get("verdict","?"), d.get("vpn_state","?"), d.get("internet_ok"),
-  d.get("dns_ok"), d.get("tailscale_ok"), pf.get("pf_anchor_evaluated")))
+  d.get("dns_ok"), d.get("tailscale_ok"), pf_wired))
 PY
     else
       echo "verdict=UNKNOWN error=status-unavailable detail=no-readable-status-file; run darkmesh audit"
