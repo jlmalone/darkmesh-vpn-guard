@@ -337,6 +337,7 @@ policy_generation() {
 write_pf_sidecar() {
   local requested="$1" action_ok="$2" generation="$3" enabled=false wired=null active=null
   local main_rules rules expected reason=pf-unavailable now tmp
+  now="$(date -u +%FT%TZ)"
   pf_enabled_now && enabled=true
   if [[ "$enabled" == true ]]; then
     reason=rule-readback-unavailable
@@ -358,6 +359,11 @@ write_pf_sidecar() {
       fi
     fi
   fi
+  if [[ "$enabled" == true ]] && ! pf_enabled_now; then
+    enabled=false
+    active=null
+    reason=pf-unavailable
+  fi
   if [[ "$action_ok" == false ]]; then
     active=null
     reason=operation-failed
@@ -366,7 +372,6 @@ write_pf_sidecar() {
     active=null
     reason=policy-generation-unconfirmed
   fi
-  now="$(date -u +%FT%TZ)"
   tmp="$(mktemp -t darkmesh-pf)" || return 0
   cat > "$tmp" <<EOF
 {

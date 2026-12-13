@@ -96,15 +96,17 @@ privileged_bootstrap_current() {
   printf '%s\n' "$permissions" | grep -Fq '/sbin/pfctl -a com.apple/vpn-guard -f /usr/local/etc/vpn-guard/unsafe.pf.conf' || return 1
   printf '%s\n' "$permissions" | grep -Fq '/sbin/pfctl -a com.apple/vpn-guard -F all' || return 1
   printf '%s\n' "$permissions" | grep -Fq '/sbin/pfctl -s info' || return 1
-  sudo -n "$ROOT_HELPER" dns-flush >/dev/null 2>&1 || return 1
   sudo -n /sbin/pfctl -s info >/dev/null 2>&1 || return 1
+  sudo -n /sbin/pfctl -s rules >/dev/null 2>&1 || return 1
+  sudo -n /sbin/pfctl -a com.apple/vpn-guard -s rules >/dev/null 2>&1 || return 1
+  sudo -n /sbin/pfctl -n -v -f "$ROOT_PF_CONF" >/dev/null 2>&1 || return 1
 }
 
 ROOT_BOOTSTRAP_CURRENT=0
 privileged_bootstrap_current && ROOT_BOOTSTRAP_CURRENT=1
 
 if [ "$DRY" = 1 ]; then
-  echo "  [dry-run] detection only — no services registered, no sudo, no changes."
+  echo "  [dry-run] detection only. Privileged probes are read-only and noninteractive."
   app=/Applications/ServerMonitor.app
   [ -x "$app/Contents/Resources/InfrastructureAgent" ] \
     && echo "  [dry-run] unified agent available: $app" \
@@ -127,7 +129,8 @@ if [[ "$ROOT_BOOTSTRAP_CURRENT" == 1 ]]; then
   log "privileged bootstrap current; no administrator prompt needed"
 elif [ -x "$BIN/install-root-helper.sh" ]; then
   log "installing fixed privileged recovery helper"
-  sudo "$BIN/install-root-helper.sh" "$user"
+  sudo "$BIN/install-root-helper.sh" "$user" ||
+    { warn "Privileged recovery helper installation failed"; exit 1; }
 else
   warn "install-root-helper.sh missing; refusing to arm an incomplete recovery stack"
   exit 1
@@ -311,8 +314,9 @@ else
     warn "sudoers failed validation; NOT installed (PF arm/flush will need a password)"
   fi
   rm -f "$tmp"
-  sudo /sbin/pfctl -a com.apple/vpn-guard -F all 2>/dev/null || true
 fi
+privileged_bootstrap_current ||
+  { warn "Installed bootstrap did not pass the PF readback checks"; exit 1; }
 
 # --- arm now + verify ---------------------------------------------------------
 if [[ -n "$PROTECT_TS_REPL" ]] \
