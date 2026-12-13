@@ -559,25 +559,49 @@ PY
 infrastructure_healthy() {
   [[ -r "$INFRA_STATUS" ]] || return 1
   /usr/bin/python3 - "$INFRA_STATUS" <<'PY' >/dev/null 2>&1
-import datetime, json, os, sys, time
+import datetime, json, math, os, stat, sys
 path = sys.argv[1]
-d = json.load(open(path))
-if d.get("schema") != 2 or time.time() - os.path.getmtime(path) > 90:
+fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+with os.fdopen(fd, "rb") as stream:
+    info = os.fstat(stream.fileno())
+    if not stat.S_ISREG(info.st_mode):
+        raise SystemExit(1)
+    payload = stream.read(131073)
+if len(payload) > 131072:
     raise SystemExit(1)
-children = {row.get("id"): row for row in d.get("children", [])}
-jobs = {row.get("id"): row for row in d.get("scheduledJobs", [])}
+report = json.loads(payload)
 now = datetime.datetime.now(datetime.timezone.utc)
+def timestamp(value):
+    parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise ValueError("Expected a timezone-aware observation")
+    return parsed
+if report.get("schema") != 2 or not 0 <= now.timestamp() - info.st_mtime <= 90:
+    raise SystemExit(1)
+reported = timestamp(report["timestamp"])
+if not 0 <= (now - reported).total_seconds() <= 90:
+    raise SystemExit(1)
+def rows_by_id(rows):
+    indexed = {row["id"]: row for row in rows}
+    if len(indexed) != len(rows):
+        raise ValueError("Duplicate supervisor identifiers")
+    return indexed
+children = rows_by_id(report.get("children", []))
+jobs = rows_by_id(report.get("scheduledJobs", []))
 def job_healthy(row):
     if row.get("timedOut") is True or row.get("terminationUncertain") is True or row.get("admissionError"):
         return False
     if row.get("running") is True:
         return True
-    if row.get("lastExitStatus") != 0 or not row.get("lastRunAt"):
+    if type(row.get("lastExitStatus")) is not int or row["lastExitStatus"] != 0 or not row.get("lastRunAt"):
         return False
-    completed = datetime.datetime.fromisoformat(row["lastRunAt"].replace("Z", "+00:00"))
-    max_age = max(90.0, float(row.get("intervalSeconds", 0)) * 2 + 30)
-    return (now - completed).total_seconds() <= max_age
-ok = d.get("configLoaded") is True
+    completed = timestamp(row["lastRunAt"])
+    interval = float(row["intervalSeconds"])
+    if not math.isfinite(interval) or interval < 1 or completed > reported:
+        return False
+    max_age = max(90.0, interval * 2 + 30)
+    return 0 <= (now - completed).total_seconds() <= max_age
+ok = report.get("configLoaded") is True and not report.get("configError")
 owned_children = ("darkmesh-healthcheck", "darkmesh-reconnect")
 ok = ok and all(key in children for key in owned_children)
 ok = ok and all(children[key].get("running") is True and children[key].get("responsive") is True
