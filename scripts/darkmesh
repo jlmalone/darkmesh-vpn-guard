@@ -72,7 +72,10 @@ try:
         generation="unselected"
     checked=datetime.datetime.fromisoformat(pf["checked_at"].replace("Z","+00:00"))
     if (checked.tzinfo is not None and 0 <= time.time()-checked.timestamp() <= 120
+            and 0 <= authored-checked.timestamp() <= 120
             and pf.get("healthcheck_validated") is True and pf.get("policy_generation")==generation
+            and pf.get("evidence_reason") == "confirmed" and "operation_succeeded" in pf
+            and (pf["operation_succeeded"] is True or pf["operation_succeeded"] is None)
             and pf.get("pf_enabled") is True and pf.get("pf_anchor") == "com.apple/vpn-guard"
             and pf.get("pf_anchor_evaluated") is True and type(pf.get("pf_kill_active")) is bool
             and pf.get("pf_kill_requested") is pf["pf_kill_active"]):

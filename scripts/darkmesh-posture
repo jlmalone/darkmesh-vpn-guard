@@ -118,7 +118,8 @@ def observed():
         ):
             try:
                 checked=dt.datetime.fromisoformat(pf["checked_at"].replace("Z","+00:00"))
-                if checked.tzinfo is not None and 0 <= time.time()-checked.timestamp() <= 120:
+                if (checked.tzinfo is not None and 0 <= time.time()-checked.timestamp() <= 120
+                        and 0 <= authored-checked.timestamp() <= 120):
                     containment=pf["pf_kill_active"]
                     value["transferProtectionCheckedAt"]=pf["checked_at"]
             except (AttributeError, KeyError, TypeError, ValueError):
