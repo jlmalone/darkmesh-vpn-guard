@@ -85,7 +85,16 @@ def observed():
         # inconsistent. Fail closed so an internet-required profile is red.
         if system_dns is not True:
             internet=False
-        value.update({"available":True,"fresh":age <= limit,"reason":"ok" if age <= limit else "status-stale","ageSeconds":round(age,3),"maxAgeSeconds":limit,"statusSchema":data.get("schema"),"internet":internet,"systemDns":system_dns,"vpn":data.get("vpn_state")=="Connected","vpnState":data.get("vpn_state"),"tailscale":data.get("tailscale_ok"),"transferSafety":(data.get("pf") or {}).get("pf_anchor_evaluated"),"verdict":data.get("verdict")})
+        pf=data.get("pf")
+        containment=None
+        if isinstance(pf,dict) and pf.get("evidence_reason")=="confirmed" and pf.get("operation_succeeded") is not False and age <= limit:
+            try:
+                checked=dt.datetime.fromisoformat(pf["checked_at"].replace("Z","+00:00")).timestamp()
+                if 0 <= time.time()-checked <= 120 and type(pf.get("pf_kill_active")) is bool:
+                    containment=pf["pf_kill_active"]
+            except (AttributeError, KeyError, TypeError, ValueError):
+                pass
+        value.update({"available":True,"fresh":age <= limit,"reason":"ok" if age <= limit else "status-stale","ageSeconds":round(age,3),"maxAgeSeconds":limit,"statusSchema":data.get("schema"),"internet":internet,"systemDns":system_dns,"vpn":data.get("vpn_state")=="Connected","vpnState":data.get("vpn_state"),"tailscale":data.get("tailscale_ok"),"transferSafety":True if containment is not None and pf.get("pf_anchor_evaluated") is True else None,"transferProtectionBlocked":containment,"verdict":data.get("verdict")})
     except Exception as exc: value.update({"reason":"status-invalid","detail":str(exc).replace("\n"," ")[:160]})
     if read_enforced()==STRICT_PROFILE:
         guard=strict_guard(); value["generalEgressGuard"]=guard["active"]; value["strictGuard"]=guard

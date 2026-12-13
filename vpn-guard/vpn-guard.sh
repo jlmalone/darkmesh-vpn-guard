@@ -320,20 +320,46 @@ ensure_pf_enabled() {
   fi
 }
 
-# Publish PF state for the healthcheck to merge into the status file (R2).
-# pf_anchor_evaluated mirrors pf_enabled: the com.apple/* hook is structural, so
-# the anchor evaluates whenever PF is on. kill_active = transfer ports blocked now.
+# Publish the requested state separately from kernel rule readback.
 write_pf_sidecar() {
-  local kill_active="$1" enabled=false now tmp
+  local requested="$1" action_ok="$2" enabled=false wired=null active=null
+  local main_rules rules expected reason=pf-unavailable now tmp
   pf_enabled_now && enabled=true
+  if [[ "$enabled" == true ]]; then
+    reason=rule-readback-unavailable
+    if main_rules="$(sudo -n /sbin/pfctl -s rules 2>/dev/null)" &&
+       rules="$(sudo -n /sbin/pfctl -a "$PF_ANCHOR" -s rules 2>/dev/null)"; then
+      reason=anchor-hook-unconfirmed
+      if printf '%s\n' "$main_rules" | grep -Fx 'anchor "com.apple/*" all' >/dev/null; then
+        wired=true
+        reason=rule-mismatch
+        if [[ "$requested" == false && -z "$rules" ]]; then
+          active=false
+          reason=confirmed
+        elif [[ "$requested" == true ]] &&
+             expected="$(sudo -n /sbin/pfctl -n -v -f "$PF_RULES" 2>/dev/null)" &&
+             [[ -n "$expected" && "$rules" == "$expected" ]]; then
+          active=true
+          reason=confirmed
+        fi
+      fi
+    fi
+  fi
+  if [[ "$action_ok" == false ]]; then
+    active=null
+    reason=operation-failed
+  fi
   now="$(date -u +%FT%TZ)"
   tmp="$(mktemp -t darkmesh-pf)" || return 0
   cat > "$tmp" <<EOF
 {
   "pf_enabled": $enabled,
   "pf_anchor": "$PF_ANCHOR",
-  "pf_anchor_evaluated": $enabled,
-  "pf_kill_active": $kill_active,
+  "pf_anchor_evaluated": $wired,
+  "pf_kill_active": $active,
+  "pf_kill_requested": $requested,
+  "operation_succeeded": $action_ok,
+  "evidence_reason": "$reason",
   "checked_at": "$now"
 }
 EOF
@@ -366,7 +392,7 @@ main() {
     else
       client_pause_all || action_ok=no
     fi
-    write_pf_sidecar true
+    if [[ "$action_ok" == yes ]]; then write_pf_sidecar true true; else write_pf_sidecar true false; fi
     if [[ "$action_ok" == yes ]]; then log "UNSAFE"; return 0; fi
     log "ERROR: forced unsafe containment could not be verified"
     return 1
@@ -421,7 +447,12 @@ main() {
     [[ "$action_ok" != yes ]] || write_guard_state "$mode" "$transfer" "$now"
   fi
 
-  if [[ "$mode" == safe && "$action_ok" == yes ]]; then write_pf_sidecar false; else write_pf_sidecar true; fi
+  local requested=false operation=null
+  [[ "$mode" != unsafe ]] || requested=true
+  if [[ "$mode" != "$last_mode" || "$transfer" != "$last_transfer" || "$reassert" == yes ]]; then
+    if [[ "$action_ok" == yes ]]; then operation=true; else operation=false; fi
+  fi
+  write_pf_sidecar "$requested" "$operation"
 }
 
 # Run main only when executed directly; allows sourcing for tests.

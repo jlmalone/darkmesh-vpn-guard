@@ -10,6 +10,9 @@
 USERNAME ALL=(root) NOPASSWD: /sbin/pfctl -a com.apple/vpn-guard -f /usr/local/etc/vpn-guard/unsafe.pf.conf
 USERNAME ALL=(root) NOPASSWD: /sbin/pfctl -a com.apple/vpn-guard -F all
 USERNAME ALL=(root) NOPASSWD: /sbin/pfctl -s info
+USERNAME ALL=(root) NOPASSWD: /sbin/pfctl -s rules
+USERNAME ALL=(root) NOPASSWD: /sbin/pfctl -a com.apple/vpn-guard -s rules
+USERNAME ALL=(root) NOPASSWD: /sbin/pfctl -n -v -f /usr/local/etc/vpn-guard/unsafe.pf.conf
 USERNAME ALL=(root) NOPASSWD: /sbin/pfctl -E
 # SSID read-back: modern macOS hides the SSID from unprivileged processes
 # (Location Services gating; networksetup reports "not associated" while
