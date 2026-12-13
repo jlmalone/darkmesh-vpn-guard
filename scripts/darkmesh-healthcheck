@@ -521,6 +521,32 @@ PY
   fi
 }
 
+validated_pf_sidecar() {
+  /usr/bin/python3 - "$PF_SIDECAR" "$ENFORCED_POSTURE_FILE" <<'PY' 2>/dev/null || printf 'null'
+import datetime, hashlib, json, sys, time
+from pathlib import Path
+
+data = json.loads(Path(sys.argv[1]).read_text())
+try:
+    generation = hashlib.sha256(Path(sys.argv[2]).read_bytes()).hexdigest()
+except FileNotFoundError:
+    generation = "unselected"
+checked = datetime.datetime.fromisoformat(data["checked_at"].replace("Z", "+00:00"))
+if not (
+    checked.tzinfo is not None
+    and 0 <= time.time() - checked.timestamp() <= 120
+    and data.get("policy_generation") == generation
+    and data.get("evidence_reason") == "confirmed"
+    and data.get("operation_succeeded") is not False
+    and data.get("pf_anchor_evaluated") is True
+    and type(data.get("pf_kill_active")) is bool
+):
+    data["pf_anchor_evaluated"] = None
+    data["pf_kill_active"] = None
+print(json.dumps(data, separators=(",", ":")))
+PY
+}
+
 infrastructure_healthy() {
   [[ -r "$INFRA_STATUS" ]] || return 1
   /usr/bin/python3 - "$INFRA_STATUS" <<'PY' >/dev/null 2>&1
@@ -587,7 +613,7 @@ status_json() {
       launchctl print "gui/$(id -u)/$agent" >/dev/null 2>&1 || services=false
     done
   fi
-  reconnect="$(valid_json_or_null "$RECONNECT_SIDECAR")"; pf="$(valid_json_or_null "$PF_SIDECAR")"
+  reconnect="$(valid_json_or_null "$RECONNECT_SIDECAR")"; pf="$(validated_pf_sidecar)"
   [[ "$WATCH" == yes ]] && breakers="$(breaker_json)"
   cat <<EOF
 {

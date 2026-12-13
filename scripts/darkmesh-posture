@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Versioned Darkmesh posture control. Read paths never mutate networking."""
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -74,6 +75,10 @@ def strict_guard():
     all_times=status["ok"] and "network lock: enabled at all times" in status["stdout"].lower()
     return {"active":lock=="true" and split=="false" and lan=="false" and all_times,
             "networkLock":lock,"splitTunnel":split,"allowLAN":lan,"allTimesReadback":all_times}
+def policy_generation():
+    try: return hashlib.sha256(ENFORCED_CONFIG.read_bytes()).hexdigest()
+    except FileNotFoundError: return "unselected"
+    except OSError: return None
 def observed():
     value={"available":False,"fresh":False,"reason":"status-unavailable","internet":None,"vpn":None,"tailscale":None,"transferSafety":None}
     try:
@@ -87,7 +92,8 @@ def observed():
             internet=False
         pf=data.get("pf")
         containment=None
-        if isinstance(pf,dict) and pf.get("evidence_reason")=="confirmed" and pf.get("operation_succeeded") is not False and age <= limit:
+        generation=policy_generation()
+        if isinstance(pf,dict) and pf.get("evidence_reason")=="confirmed" and pf.get("operation_succeeded") is not False and age <= limit and generation is not None and pf.get("policy_generation")==generation:
             try:
                 checked=dt.datetime.fromisoformat(pf["checked_at"].replace("Z","+00:00")).timestamp()
                 if 0 <= time.time()-checked <= 120 and type(pf.get("pf_kill_active")) is bool:

@@ -26,6 +26,7 @@ PF_ANCHOR="${PF_ANCHOR:-com.apple/vpn-guard}"
 PF_SIDECAR="${PF_SIDECAR:-${DARKMESH_PF_SIDECAR:-/tmp/darkmesh-pf.json}}"
 GUARD_STATE_FILE="${DARKMESH_GUARD_STATE:-$HOME/.config/darkmesh/vpn-guard-state}"
 TRANSFER_DESIRED_FILE="${DARKMESH_TRANSFER_DESIRED:-$HOME/.config/darkmesh/transfer-desired}"
+ENFORCED_POSTURE_FILE="${DARKMESH_ENFORCED_POSTURE_FILE:-$HOME/.config/darkmesh/posture-enforced.json}"
 REASSERT_SECONDS="${DARKMESH_GUARD_REASSERT_SECONDS:-600}"
 COOKIE_JAR="$(mktemp -t vpn-guard-client)"
 LOG_DIR="$HOME/Library/Logs/vpn-guard"
@@ -320,9 +321,21 @@ ensure_pf_enabled() {
   fi
 }
 
+policy_generation() {
+  local digest
+  if [[ ! -e "$ENFORCED_POSTURE_FILE" && ! -L "$ENFORCED_POSTURE_FILE" ]]; then
+    printf '%s\n' unselected
+    return
+  fi
+  digest="$(/usr/bin/shasum -a 256 < "$ENFORCED_POSTURE_FILE")" || return 1
+  digest="${digest%% *}"
+  [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || return 1
+  printf '%s\n' "$digest"
+}
+
 # Publish the requested state separately from kernel rule readback.
 write_pf_sidecar() {
-  local requested="$1" action_ok="$2" enabled=false wired=null active=null
+  local requested="$1" action_ok="$2" generation="$3" enabled=false wired=null active=null
   local main_rules rules expected reason=pf-unavailable now tmp
   pf_enabled_now && enabled=true
   if [[ "$enabled" == true ]]; then
@@ -349,6 +362,10 @@ write_pf_sidecar() {
     active=null
     reason=operation-failed
   fi
+  if [[ -z "$generation" || "$(policy_generation)" != "$generation" ]]; then
+    active=null
+    reason=policy-generation-unconfirmed
+  fi
   now="$(date -u +%FT%TZ)"
   tmp="$(mktemp -t darkmesh-pf)" || return 0
   cat > "$tmp" <<EOF
@@ -359,6 +376,7 @@ write_pf_sidecar() {
   "pf_kill_active": $active,
   "pf_kill_requested": $requested,
   "operation_succeeded": $action_ok,
+  "policy_generation": "$generation",
   "evidence_reason": "$reason",
   "checked_at": "$now"
 }
@@ -380,6 +398,8 @@ apply_pf_safe() {
 }
 
 main() {
+  local generation
+  generation="$(policy_generation)" || generation=""
   if [[ "${1:-}" == --force-unsafe ]]; then
     local action_ok=yes
     log "forced unsafe: restoring transfer-client containment before network recovery"
@@ -392,7 +412,7 @@ main() {
     else
       client_pause_all || action_ok=no
     fi
-    if [[ "$action_ok" == yes ]]; then write_pf_sidecar true true; else write_pf_sidecar true false; fi
+    if [[ "$action_ok" == yes ]]; then write_pf_sidecar true true "$generation"; else write_pf_sidecar true false "$generation"; fi
     if [[ "$action_ok" == yes ]]; then log "UNSAFE"; return 0; fi
     log "ERROR: forced unsafe containment could not be verified"
     return 1
@@ -452,7 +472,7 @@ main() {
   if [[ "$mode" != "$last_mode" || "$transfer" != "$last_transfer" || "$reassert" == yes ]]; then
     if [[ "$action_ok" == yes ]]; then operation=true; else operation=false; fi
   fi
-  write_pf_sidecar "$requested" "$operation"
+  write_pf_sidecar "$requested" "$operation" "$generation"
 }
 
 # Run main only when executed directly; allows sourcing for tests.
