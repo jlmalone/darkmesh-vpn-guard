@@ -212,12 +212,13 @@ def selected_profile(policy):
     if "selectedProfile" in policy: return policy["selectedProfile"]
     try: return json.loads(CONFIG.read_text()).get("profile")
     except (AttributeError, OSError, ValueError): return None
-def host_protects_tailscale():
+def host_protects_tailscale(policy):
+    if type(policy.get("hostProtectTailscale")) is bool: return policy["hostProtectTailscale"]
     try: return PROTECT_TAILSCALE.read_text().strip().lower() in ("on","yes","1","true")
     except Exception: return False
-def host_policy_conflict(profile):
-    return host_protects_tailscale() and profile.get("required",{}).get("tailscale") is not True
-def write_policy(policy, profile_id, enforce):
+def host_policy_conflict(profile, policy):
+    return host_protects_tailscale(policy) and profile.get("required",{}).get("tailscale") is not True
+def write_policy(policy, profile_id, enforce, replace_host_policy=False):
     generation=policy.get("generation",0)
     if type(generation) is not int or generation<0: raise ValueError("Invalid posture generation")
     if not enforce and policy.get("selectedProfile")==profile_id: return
@@ -225,6 +226,8 @@ def write_policy(policy, profile_id, enforce):
               **policy,"selectedProfile":profile_id,"selectedAt":now()}
     if enforce:
         selected.update(profile=profile_id, appliedAt=now(), generation=generation+1)
+    if replace_host_policy:
+        selected["hostProtectTailscale"]=False
     write_json_document(ENFORCED_CONFIG, selected)
 def read_enforced():
     try: return read_policy().get("profile")
@@ -287,7 +290,7 @@ def apply(profile_id, replace_host_policy=False):
         if profile_id is None: profile_id=selected_profile(policy)
         p=get_profile(profile_id)
         if not p: emit({"schema":2,"kind":"darkmesh-posture-apply","applied":False,"reason":"unknown-profile"},2)
-        if host_policy_conflict(p) and not replace_host_policy: emit({"schema":2,"kind":"darkmesh-posture-apply","profile":profile_id,"applied":False,"reason":"host-policy-conflict","requiredByHost":"tailscale","rollback":{"attempted":False,"reason":"no-action-taken"}},4)
+        if host_policy_conflict(p,policy) and not replace_host_policy: emit({"schema":2,"kind":"darkmesh-posture-apply","profile":profile_id,"applied":False,"reason":"host-policy-conflict","requiredByHost":"tailscale","rollback":{"attempted":False,"reason":"no-action-taken"}},4)
         if p["transition"].get("apply")=="refuse": emit({"schema":2,"kind":"darkmesh-posture-apply","profile":profile_id,"applied":False,"reason":"capability-unavailable","requiredCapability":"machine-wide-kill-switch","capabilities":p.get("capabilities",{}),"rollback":{"attempted":False,"reason":"no-action-taken"}},4)
         previous=policy.get("profile"); initial=observed(); initial["vpnIntent"]=Path(os.environ.get("DARKMESH_VPN_DESIRED", HOME / ".config/darkmesh/vpn-desired")).read_text().strip() if Path(os.environ.get("DARKMESH_VPN_DESIRED", HOME / ".config/darkmesh/vpn-desired")).exists() else None
         if initial.get("fresh") is not True or initial.get("transferSafety") is not True: emit({"schema":2,"kind":"darkmesh-posture-apply","profile":profile_id,"applied":False,"reason":"fresh-transfer-containment-required","initial":initial,"rollback":{"attempted":False,"reason":"preflight-failed"}},3)
@@ -302,15 +305,13 @@ def apply(profile_id, replace_host_policy=False):
         )
         record={"schema":1,"profile":profile_id,"previousProfile":previous,"state":"applying",
                 "startedAt":now(),"strictCleanupRequired":leaving_strict}
-        replace=host_policy_conflict(p)
+        replace=host_policy_conflict(p,policy)
         if replace and not replace_host_policy:
             emit({"schema":2,"kind":"darkmesh-posture-apply","profile":profile_id,"applied":False,"reason":"host-policy-conflict","requiredByHost":"tailscale","rollback":{"attempted":False,"reason":"no-action-taken"}},4)
         write_transition(record)
+        write_policy(policy, profile_id, enforce=True, replace_host_policy=replace)
         if replace:
-            temp=PROTECT_TAILSCALE.with_name(PROTECT_TAILSCALE.name+f".tmp.{os.getpid()}")
-            temp.write_text("off\n"); os.chmod(temp,0o600); temp.replace(PROTECT_TAILSCALE)
             evidence.append({"step":"replace-host-policy","ok":True,"detail":"explicit apply replaced host Tailscale requirement"})
-        write_policy(policy, profile_id, enforce=True)
         transition=p["transition"]; initial_ssh=ssh_reachability() if transition.get("vpn")=="attempt-with-rollback" else None
         def failed(reason, post=None):
             write_transition({**record,"state":"degraded","reason":reason,"finishedAt":now()})
@@ -376,11 +377,24 @@ def main():
         handle=acquire_lock()
         if handle is None: emit({"schema":2,"kind":"darkmesh-posture-selection","applied":False,"reason":"apply-in-progress"},5)
         try:
-            if host_policy_conflict(profile): emit({"schema":2,"kind":"darkmesh-posture-selection","profile":args[1],"applied":False,"reason":"host-policy-conflict","requiredByHost":"tailscale"},4)
-            write_policy(read_policy(), args[1], enforce=False)
+            policy=read_policy()
+            if host_policy_conflict(profile,policy): emit({"schema":2,"kind":"darkmesh-posture-selection","profile":args[1],"applied":False,"reason":"host-policy-conflict","requiredByHost":"tailscale"},4)
+            write_policy(policy, args[1], enforce=False)
         finally:
             os.close(handle)
         emit({"schema":2,"kind":"darkmesh-posture-selection","profile":args[1],"applied":False,"reason":"desired-recorded"})
+    if command=="host-protection" and len(args)==2 and args[1] in ("on","off","default"):
+        handle=acquire_lock()
+        if handle is None: emit({"schema":2,"kind":"darkmesh-host-protection","applied":False,"reason":"apply-in-progress"},5)
+        try:
+            previous=read_policy()
+            policy=previous.copy()
+            if args[1]=="default": policy.pop("hostProtectTailscale",None)
+            else: policy.update(schema=1,hostProtectTailscale=args[1]=="on")
+            if policy!=previous: write_json_document(ENFORCED_CONFIG,policy)
+        finally:
+            os.close(handle)
+        emit({"schema":2,"kind":"darkmesh-host-protection","selection":args[1]})
     if command=="show" and len(args) in (1,2): show()
     if command=="health" and len(args) in (1,2): health()
     if command=="topology" and len(args) in (1,2): topology()
@@ -390,5 +404,5 @@ def main():
         replace_host_policy="--replace-host-policy" in args[1:]
         apply_args=[arg for arg in args[1:] if arg!="--replace-host-policy"]
         if len(apply_args)<=1: apply(apply_args[0] if apply_args else None,replace_host_policy)
-    print("Usage: darkmesh posture {profiles|show|set <id>|topology|probe|report|apply [id]} [--json]",file=sys.stderr); raise SystemExit(2)
+    print("Usage: darkmesh posture {profiles|show|set <id>|host-protection <on|off|default>|topology|probe|report|apply [id]} [--json]",file=sys.stderr); raise SystemExit(2)
 if __name__=="__main__": main()

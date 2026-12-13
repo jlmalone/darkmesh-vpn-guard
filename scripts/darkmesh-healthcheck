@@ -198,8 +198,11 @@ probe_tailscale() {
 }
 
 tailscale_required() {
-  local host_policy=""
-  [[ ! -r "${DARKMESH_PROTECT_TAILSCALE_FILE:-$HOME/.config/darkmesh/protect-tailscale}" ]] || host_policy="$(tr '[:upper:]' '[:lower:]' < "${DARKMESH_PROTECT_TAILSCALE_FILE:-$HOME/.config/darkmesh/protect-tailscale}" | tr -d '[:space:]')"
+  local host_policy
+  host_policy="$(/usr/bin/plutil -extract hostProtectTailscale raw -expect bool -o - "$ENFORCED_POSTURE_FILE" 2>/dev/null || true)"
+  if [[ -z "$host_policy" && -r "${DARKMESH_PROTECT_TAILSCALE_FILE:-$HOME/.config/darkmesh/protect-tailscale}" ]]; then
+    host_policy="$(tr '[:upper:]' '[:lower:]' < "${DARKMESH_PROTECT_TAILSCALE_FILE:-$HOME/.config/darkmesh/protect-tailscale}" | tr -d '[:space:]')"
+  fi
   case "$host_policy" in
     on|yes|1|true) return 0 ;;
     off|no|0|false) ;;

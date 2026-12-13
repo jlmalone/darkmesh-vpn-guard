@@ -90,14 +90,17 @@ It should be a display and control surface only:
 This keeps the Swift menu-bar app from becoming the source of truth for network
 policy.
 
-Selecting a posture and applying it are separate. Only a successful Apply
-writes `~/.config/darkmesh/posture-enforced.json` and changes continuous
-supervision. On a host with `protect-tailscale=on`, a posture that does not
+Selecting a posture and applying it are separate. Both write
+`~/.config/darkmesh/posture-enforced.json`. Apply commits the enforced profile
+and changes continuous supervision after preflight. On a host with Tailscale
+protection enabled, a posture that does not
 require Tailscale is rejected before any network action unless the explicit
 `--replace-host-policy` option is supplied. Server Monitor's confirmed Apply
 command should include that option. After the containment and capability
-preflights pass, it atomically saves `protect-tailscale=off` when the chosen
-profile conflicts with that host requirement. The selected policy persists
+preflights pass, it commits the host override and the profile in the same
+atomic write when the chosen profile conflicts with that host requirement.
+Use `darkmesh posture host-protection on` to restore the host guard, or
+`host-protection default` to use the legacy host preference. The selected policy persists
 even if its network requirements have not yet converged.
 
 The healthcheck reads the saved host requirement on every tick. An explicit

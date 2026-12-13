@@ -97,8 +97,11 @@ notify() { osascript -e "display notification \"$1\" with title \"darkmesh\"" >/
 vpn_state()   { "$CTL" --timeout 4 get connectionstate 2>/dev/null | head -1; }
 desired()     { tr -d '[:space:]' < "$DESIRED_FILE" 2>/dev/null; }
 tailscale_required() {
-  local value=""
-  [ -r "$PROTECT_TAILSCALE_FILE" ] && value="$(tr '[:upper:]' '[:lower:]' < "$PROTECT_TAILSCALE_FILE" | tr -d '[:space:]')"
+  local value
+  value="$(/usr/bin/plutil -extract hostProtectTailscale raw -expect bool -o - "$ENFORCED_POSTURE_FILE" 2>/dev/null || true)"
+  if [[ -z "$value" && -r "$PROTECT_TAILSCALE_FILE" ]]; then
+    value="$(tr '[:upper:]' '[:lower:]' < "$PROTECT_TAILSCALE_FILE" | tr -d '[:space:]')"
+  fi
   case "$value" in on|yes|1|true) return 0 ;; esac
   grep -Eq '"profile"[[:space:]]*:[[:space:]]*"(tailscale-required-[^"]+|dual-required-zero-general-egress-leak)"' "$ENFORCED_POSTURE_FILE" 2>/dev/null
 }
