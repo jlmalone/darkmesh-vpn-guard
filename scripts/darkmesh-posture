@@ -22,6 +22,8 @@ PROTECT_TAILSCALE = Path(os.environ.get("DARKMESH_PROTECT_TAILSCALE_FILE", HOME 
 LOCK = Path(os.environ.get("DARKMESH_POSTURE_LOCK", HOME / ".config/darkmesh/posture.apply.lock"))
 TRANSITION_FILE = LOCK.with_name(LOCK.name + ".transition.json")
 TRANSITION_HISTORY = LOCK.with_name(LOCK.name + ".history.json")
+RECONNECT_STATE = Path(os.environ.get("DARKMESH_RECONNECT_STATE", HOME / ".config/darkmesh/reconnect-state"))
+RECONNECT_HISTORY = Path(os.environ.get("DARKMESH_RECONNECT_HISTORY", f"{RECONNECT_STATE}.history.tsv"))
 MAX_TRANSITION_HISTORY = 64
 ROOT = Path(__file__).resolve().parent
 HEALTH = os.environ.get("DARKMESH_HEALTHCHECK", str(ROOT / "darkmesh-healthcheck"))
@@ -307,6 +309,34 @@ def record_transition_history(data):
         write_json_document(TRANSITION_HISTORY,{"schema":1,"transitions":records})
     except (OSError, ValueError):
         print("Posture history unavailable; current transition record was preserved",file=sys.stderr)
+def read_reconnect_history():
+    try:
+        with RECONNECT_HISTORY.open("rb") as stream:
+            payload=stream.read(65537)
+    except FileNotFoundError:
+        return []
+    if len(payload)>65536:
+        raise ValueError("Reconnect history exceeds capacity")
+    records={}
+    for line in payload.decode("ascii").splitlines()[-64:]:
+        fields=line.split("\t")
+        if len(fields)!=8:
+            continue
+        decision_id,started_at,generation,attempt,reason,state,code,elapsed=fields
+        if (not re.fullmatch(r"[0-9a-fA-F-]{36}",decision_id)
+            or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z",started_at)
+            or not re.fullmatch(r"[0-9]{1,9}",attempt)
+            or reason not in ("ordinary-network-available","restricted-network-attempt")
+            or state not in ("attempting","vpn-observed-connected","vpn-not-observed-connected")):
+            continue
+        row={"decisionId":decision_id,"profile":"VPN reconnect",
+             "state":"outcome-unrecorded" if state=="attempting" else state,
+             "startedAt":started_at,"reason":reason,"attempt":int(attempt)}
+        if re.fullmatch(r"[0-9]{1,18}",generation): row["policyGeneration"]=int(generation)
+        if re.fullmatch(r"[0-9]{1,3}",code): row["actions"]=[{"step":"connect-command","ok":code=="0","code":int(code)}]
+        if re.fullmatch(r"[0-9]{1,12}",elapsed): row["elapsedMs"]=int(elapsed)
+        records[decision_id]=row
+    return list(records.values())
 def history():
     current=transition_status()
     try:
@@ -319,6 +349,10 @@ def history():
         records=merge_transition_history(records,current)
         if not current.get("decisionId"):
             records=(records+[current])[-MAX_TRANSITION_HISTORY:]
+    try:
+        records=sorted(records+read_reconnect_history(),key=lambda row: str(row.get("startedAt","")))[-MAX_TRANSITION_HISTORY:]
+    except (OSError, ValueError):
+        available=False
     emit({"schema":1,"kind":"darkmesh-posture-history","historyAvailable":available,"transitions":records})
 def write_json_document(path, data):
     path.parent.mkdir(parents=True,exist_ok=True)

@@ -115,11 +115,11 @@ existing recovery owner and never enables Network Lock. See
 records the continuously enforced profile separately, so a failed transition
 cannot silently replace the last working contract.
 
-`darkmesh posture history` reads the latest 64 local apply decisions as JSON.
-Each completed record includes its reason, target policy generation, duration,
-and the outcomes of attempted actions. Interrupted applies are marked
-separately. The history command reads local state and does not probe or change
-the network.
+`darkmesh posture history` reads up to 64 local posture and automatic VPN
+reconnect decisions as JSON. Completed records include their reason, policy
+generation when available, duration, and action outcomes. Reconnect history
+distinguishes the connect command's exit result from observed VPN connection.
+The history command reads local state and does not probe or change the network.
 
 A VPN-forbidden profile is also continuous policy. The reconnect owner keeps
 VPN intent off and restores the contained plain path if another command later

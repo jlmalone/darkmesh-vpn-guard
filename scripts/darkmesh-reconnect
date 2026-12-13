@@ -46,6 +46,7 @@ DESIRED_FILE="${DARKMESH_VPN_DESIRED:-$HOME/.config/darkmesh/vpn-desired}"
 REARM_FILE="${DARKMESH_VPN_REARM:-$HOME/.config/darkmesh/vpn-rearm}"
 RECONNECT_REQUEST="${DARKMESH_RECONNECT_REQUEST:-$HOME/.config/darkmesh/reconnect-request.json}"
 RECOVERY_STATE="${DARKMESH_RECONNECT_STATE:-$HOME/.config/darkmesh/reconnect-state}"
+RECONNECT_HISTORY="${DARKMESH_RECONNECT_HISTORY:-${RECOVERY_STATE}.history.tsv}"
 PID_FILE="${DARKMESH_RECONNECT_PID_FILE:-$HOME/.config/darkmesh/reconnect.pid}"
 LOG_DIR="$HOME/Library/Logs/darkmesh"; LOG="$LOG_DIR/reconnect.log"
 ACTION_LOG="$LOG_DIR/actions.log"
@@ -92,6 +93,20 @@ mkdir -p "$LOG_DIR" "$(dirname "$DESIRED_FILE")"
 [ -f "$DESIRED_FILE" ] || printf 'on\n' > "$DESIRED_FILE"
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG" >&2; }
 action_log() { printf '%s fault=vpn verb=%s result=%s\n' "$(date -u +%FT%TZ)" "$1" "$2" >> "$ACTION_LOG"; }
+record_reconnect() { # id started_at generation attempt reason state command_exit elapsed_ms
+  local tmp
+  tmp="$(mktemp "${RECONNECT_HISTORY}.XXXXXX")" || return 0
+  if {
+    if [[ -f "$RECONNECT_HISTORY" ]]; then
+      /usr/bin/tail -c 65536 "$RECONNECT_HISTORY" | /usr/bin/tail -n 63
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$@"
+  } > "$tmp"; then
+    mv -f "$tmp" "$RECONNECT_HISTORY" || rm -f "$tmp"
+  else
+    rm -f "$tmp"
+  fi
+}
 notify() { osascript -e "display notification \"$1\" with title \"darkmesh\"" >/dev/null 2>&1 || true; }
 
 vpn_state()   { "$CTL" --timeout 4 get connectionstate 2>/dev/null | head -1; }
@@ -803,12 +818,30 @@ while true; do
     log "required Tailscale coexistence settings restored"
   fi
 
-  log "recovering: state=$s, attempt $(( consecutive_fails + 1 ))"
+  attempt_number=$(( consecutive_fails + 1 ))
+  log "recovering: state=$s, attempt $attempt_number"
   [[ "$plain_class" == restricted ]] && restricted_attempts=$((restricted_attempts + 1))
   write_sidecar "connecting" "$s"
-  "$CTL" --timeout 30 connect >/dev/null 2>&1 || true
+  decision_id="$(/usr/bin/uuidgen 2>/dev/null)" || decision_id=""
+  decision_at="$(date -u +%FT%TZ)"
+  decision_started="$SECONDS"
+  decision_generation="$(/usr/bin/plutil -extract generation raw -expect integer -o - "$ENFORCED_POSTURE_FILE" 2>/dev/null)" || decision_generation=""
+  [[ "$decision_generation" =~ ^[0-9]{1,18}$ ]] || decision_generation=unknown
+  decision_reason=ordinary-network-available
+  [[ "$plain_class" != restricted ]] || decision_reason=restricted-network-attempt
+  if [[ -n "$decision_id" ]]; then
+    record_reconnect "$decision_id" "$decision_at" "$decision_generation" "$attempt_number" "$decision_reason" attempting unknown unknown
+  fi
+  connect_exit=0
+  "$CTL" --timeout 30 connect >/dev/null 2>&1 || connect_exit=$?
   wait_for_vpn_result "$CONNECT_OBSERVE"
   s2="$VPN_RESULT"
+  if [[ -n "$decision_id" ]]; then
+    decision_state=vpn-not-observed-connected
+    [[ "$s2" != Connected ]] || decision_state=vpn-observed-connected
+    record_reconnect "$decision_id" "$decision_at" "$decision_generation" "$attempt_number" "$decision_reason" \
+      "$decision_state" "$connect_exit" "$(( (SECONDS - decision_started) * 1000 ))"
+  fi
   if [ "$s2" = "Connected" ]; then
     log "  reconnected"
     consecutive_fails=0; failing_since=0; backoff="$INTERVAL_RECOVER"; next_attempt_at=0
