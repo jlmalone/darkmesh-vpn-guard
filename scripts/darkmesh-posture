@@ -96,10 +96,21 @@ def observed():
         pf=data.get("pf")
         containment=None
         generation=policy_generation()
-        if isinstance(pf,dict) and pf.get("evidence_reason")=="confirmed" and pf.get("operation_succeeded") is not False and age <= limit and generation is not None and pf.get("policy_generation")==generation:
+        if (
+            isinstance(pf, dict) and pf.get("healthcheck_validated") is True
+            and pf.get("evidence_reason") == "confirmed"
+            and "operation_succeeded" in pf
+            and (pf["operation_succeeded"] is True or pf["operation_succeeded"] is None)
+            and pf.get("pf_enabled") is True and pf.get("pf_anchor") == "com.apple/vpn-guard"
+            and pf.get("pf_anchor_evaluated") is True
+            and type(pf.get("pf_kill_active")) is bool
+            and pf.get("pf_kill_requested") is pf["pf_kill_active"]
+            and 0 <= time.time() - authored and age <= limit
+            and generation is not None and pf.get("policy_generation") == generation
+        ):
             try:
-                checked=dt.datetime.fromisoformat(pf["checked_at"].replace("Z","+00:00")).timestamp()
-                if 0 <= time.time()-checked <= 120 and type(pf.get("pf_kill_active")) is bool:
+                checked=dt.datetime.fromisoformat(pf["checked_at"].replace("Z","+00:00"))
+                if checked.tzinfo is not None and 0 <= time.time()-checked.timestamp() <= 120:
                     containment=pf["pf_kill_active"]
                     value["transferProtectionCheckedAt"]=pf["checked_at"]
             except (AttributeError, KeyError, TypeError, ValueError):

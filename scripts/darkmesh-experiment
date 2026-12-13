@@ -414,11 +414,13 @@ valid = (
     and 0 <= now - os.path.getmtime(path) <= min(max_age, 120)
     and data.get("policy_generation") == generation
     and data.get("evidence_reason") == "confirmed"
-    and data.get("operation_succeeded") is not False
+    and "operation_succeeded" in data
+    and (data["operation_succeeded"] is True or data["operation_succeeded"] is None)
     and data.get("pf_enabled") is True
     and data.get("pf_anchor") == "com.apple/vpn-guard"
     and data.get("pf_anchor_evaluated") is True
     and data.get("pf_kill_active") is True
+    and data.get("pf_kill_requested") is True
 )
 raise SystemExit(0 if valid else 1)
 PY
