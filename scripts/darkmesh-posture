@@ -332,7 +332,7 @@ def read_reconnect_history():
             or reason not in ("ordinary-network-available","restricted-network-attempt")
             or state not in ("attempting","vpn-observed-connected","vpn-not-observed-connected")):
             continue
-        row={"decisionId":decision_id,"profile":"VPN reconnect",
+        row={"decisionId":decision_id,"profile":"VPN reconnect","owner":"Reconnect watchdog",
              "state":"outcome-unrecorded" if state=="attempting" else state,
              "startedAt":started_at,"reason":reason,"attempt":int(attempt)}
         if re.fullmatch(r"[0-9]{1,18}",generation): row["policyGeneration"]=int(generation)
@@ -365,10 +365,47 @@ def read_log_tail(path):
 
 def read_healthcheck_history():
     records=[]
+    decisions={}
     labels={"dns_dead":"DNS recovery","crd_wedged":"Remote desktop recovery","vpn_path":"Network recovery"}
     states={"issued":"command-issued","ok":"reported-ok","failed":"command-failed",
             "still-dead":"fault-still-present","gave-up":"breaker-open"}
     for device,inode,position,line in read_log_tail(HEALTH_ACTIONS):
+        timestamp=rb"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)"
+        decision=rb"id=([a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})"
+        request=re.fullmatch(
+            timestamp+rb" recovery-decision "+decision+rb" fault=([a-z_]+) verb=([a-z-]+) attempt=([0-9]{1,9})"
+            rb" generation=([0-9]{1,18}|unknown) reason=([a-z-]+)\n",line,
+        )
+        if request:
+            started,decision_id,fault,verb,attempt,generation,reason=(value.decode("ascii") for value in request.groups())
+            if fault not in labels or decision_id in decisions:
+                continue
+            entry={"decisionId":decision_id,"profile":labels[fault],"owner":"Healthcheck watchdog",
+                   "state":"outcome-unrecorded","startedAt":started,"attempt":int(attempt),
+                   "reason":f"{verb} · {reason}"}
+            if generation!="unknown": entry["policyGeneration"]=int(generation)
+            decisions[decision_id]=(entry,verb)
+            records.append(entry)
+            continue
+        command=re.fullmatch(timestamp+rb" recovery-command "+decision+
+                             rb" result=(issued|failed) elapsed_ms=([0-9]{1,12})\n",line)
+        if command:
+            finished,decision_id,result,elapsed=(value.decode("ascii") for value in command.groups())
+            if decision_id in decisions:
+                entry,verb=decisions[decision_id]
+                if finished>=entry["startedAt"] and "finishedAt" not in entry:
+                    entry.update(state=states[result],finishedAt=finished,elapsedMs=int(elapsed),
+                                 actions=[{"step":verb,"ok":result=="issued"}])
+            continue
+        observation=re.fullmatch(timestamp+rb" recovery-observation "+decision+
+                                 rb" result=(probe-recovered|requirement-ended)\n",line)
+        if observation:
+            observed,decision_id,result=(value.decode("ascii") for value in observation.groups())
+            if decision_id in decisions:
+                entry,_=decisions[decision_id]
+                if observed>=entry.get("finishedAt",entry["startedAt"]):
+                    entry.update(observedAt=observed,state="fault-observed-recovered" if result=="probe-recovered" else result)
+            continue
         match=re.fullmatch(
             rb"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z) fault=([a-z_]+) "
             rb"rung=([a-z0-9-]{1,16}) verb=([a-z0-9-]{1,32}) result=([a-z-]+) breaker=(open|closed)\n",line,
@@ -379,7 +416,7 @@ def read_healthcheck_history():
         if fault not in labels or result not in states:
             continue
         row={"decisionId":str(uuid.uuid5(uuid.NAMESPACE_OID,f"{device}:{inode}:{position}:{line.hex()}")),
-             "profile":labels[fault],"state":states[result],"startedAt":started,
+             "profile":labels[fault],"owner":"Healthcheck watchdog","state":states[result],"startedAt":started,
              "reason":f"{verb} · rung {rung} · breaker {breaker}"}
         if rung=="recovered":
             row.update(state="fault-observed-recovered",reason="Healthcheck reported recovery")
@@ -401,7 +438,7 @@ def read_containment_history():
         match=request.fullmatch(line)
         if match:
             started,decision_id,digest,requested,reason=(part.decode("ascii") for part in match.groups())
-            records[decision_id]={"decisionId":decision_id,"profile":"Transfer containment",
+            records[decision_id]={"decisionId":decision_id,"profile":"Transfer containment","owner":"Transfer guard",
                                   "state":"outcome-unrecorded","startedAt":started,
                                   "reason":f"Requested {'blocking' if requested=='true' else 'clear'} · {reason}",
                                   "policyDigest":digest}
@@ -420,7 +457,7 @@ def read_containment_history():
         request_detail=records.get(decision_id,{}).get(
             "reason",f"Requested {'blocking' if requested=='true' else 'clear'}"
         )
-        records[decision_id]={"decisionId":decision_id,"profile":"Transfer containment","state":state,
+        records[decision_id]={"decisionId":decision_id,"profile":"Transfer containment","owner":"Transfer guard","state":state,
                               "startedAt":started,"finishedAt":finished,"elapsedMs":int(elapsed),
                               "reason":f"{request_detail} · {reason}","policyDigest":digest}
     return list(records.values())[-MAX_TRANSITION_HISTORY:]
@@ -437,6 +474,8 @@ def history():
         records=merge_transition_history(records,current)
         if not current.get("decisionId"):
             records=(records+[current])[-MAX_TRANSITION_HISTORY:]
+    for record in records:
+        record.setdefault("owner","Posture controller")
     try:
         records+=read_reconnect_history()
     except (OSError, ValueError):

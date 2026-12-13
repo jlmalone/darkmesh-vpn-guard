@@ -87,6 +87,39 @@ action_log() {
     "$(now_iso)" "$1" "$2" "$3" "$4" "$5" >> "$ACTION_LOG"
 }
 
+begin_recovery_decision() {
+  local fault="$1" verb="$2" attempt="$3" reason="$4"
+  RECOVERY_DECISION_ID="$(/usr/bin/uuidgen 2>/dev/null)" || RECOVERY_DECISION_ID=""
+  RECOVERY_DECISION_START="$SECONDS"
+  [[ -n "$RECOVERY_DECISION_ID" ]] || return 0
+  local generation
+  generation="$(/usr/bin/plutil -extract generation raw -o - "$ENFORCED_POSTURE_FILE" 2>/dev/null)" || generation=unknown
+  [[ "$generation" =~ ^[0-9]{1,18}$ ]] || generation=unknown
+  case "$fault" in
+    dns_dead) DNS_LAST_DECISION_ID="$RECOVERY_DECISION_ID" ;;
+    crd_wedged) CRD_LAST_DECISION_ID="$RECOVERY_DECISION_ID" ;;
+    vpn_path) VPN_LAST_DECISION_ID="$RECOVERY_DECISION_ID" ;;
+  esac
+  printf '%s recovery-decision id=%s fault=%s verb=%s attempt=%s generation=%s reason=%s\n' "$(now_iso)" "$RECOVERY_DECISION_ID" "$fault" "$verb" "$attempt" "$generation" "$reason" >> "$ACTION_LOG" || true
+}
+
+finish_recovery_command() {
+  [[ -n "${RECOVERY_DECISION_ID:-}" ]] || return 1
+  printf '%s recovery-command id=%s result=%s elapsed_ms=%s\n' "$(now_iso)" "$RECOVERY_DECISION_ID" "$1" "$(((SECONDS - RECOVERY_DECISION_START) * 1000))" >> "$ACTION_LOG" || true
+  RECOVERY_DECISION_ID=""
+}
+
+observe_recovery_outcome() {
+  local fault="$1" result="$2" decision=""
+  case "$fault" in
+    dns_dead) decision="${DNS_LAST_DECISION_ID:-}"; DNS_LAST_DECISION_ID="" ;;
+    crd_wedged) decision="${CRD_LAST_DECISION_ID:-}"; CRD_LAST_DECISION_ID="" ;;
+    vpn_path) decision="${VPN_LAST_DECISION_ID:-}"; VPN_LAST_DECISION_ID="" ;;
+  esac
+  [[ -n "$decision" ]] || return 1
+  printf '%s recovery-observation id=%s result=%s\n' "$(now_iso)" "$decision" "$result" >> "$ACTION_LOG" || true
+}
+
 run_with_deadline() {
   local seconds="$1"; shift
   local output pid started status=0
@@ -333,14 +366,15 @@ maybe_restore_override() {
     journal_version="$(stat -f %m "$DNS_OVERRIDE_JOURNAL" 2>/dev/null || echo 0)"
     failed_version="$(cat "$DNS_RESTORE_FAILURE_MARKER" 2>/dev/null || true)"
     [[ "$failed_version" == "$journal_version" ]] && return 0
+    begin_recovery_decision dns_dead dns-restore 1 override-no-longer-matches
     if root_call dns-restore >/dev/null 2>&1; then
       rm -f "$DNS_RESTORE_FAILURE_MARKER"
       log "dns override restored before probing (network/source changed)"
-      action_log dns_dead restore dns-restore ok closed
+      finish_recovery_command issued || action_log dns_dead restore dns-restore ok closed
     else
       printf '%s\n' "$journal_version" > "$DNS_RESTORE_FAILURE_MARKER"
       log "dns override restore failed"
-      action_log dns_dead restore dns-restore failed open
+      finish_recovery_command failed || action_log dns_dead restore dns-restore failed open
       notify_once dns-restore
     fi
   fi
@@ -434,14 +468,16 @@ prepare_breaker_fault() {
 }
 
 fault_recovered() {
-  local fault="$1" state rung ticks flaps now
+  local fault="$1" outcome="${2:-probe-recovered}" state rung ticks flaps now
+  local traced=no
+  if observe_recovery_outcome "$fault" "$outcome"; then traced=yes; fi
   state="$(breaker_get "$fault" state closed)"; rung="$(breaker_get "$fault" rung 0)"
   if [[ "$state" != closed || "$rung" != 0 ]]; then
     flaps="$(breaker_get "$fault" recover_refail_count 0)"; flaps=$((flaps + 1)); now="$(now_epoch)"
     breaker_update "$fault" state string closed rung integer 0 cycles integer 0 dead_ticks integer 0 \
       opened_at integer 0 alerted_at integer 0 gave_up bool false recover_refail_count integer "$flaps" \
       last_action string recovered last_action_at integer "$now"
-    action_log "$fault" recovered none ok closed
+    [[ "$traced" == yes || "$outcome" != probe-recovered ]] || action_log "$fault" recovered none ok closed
   else
     ticks="$(breaker_get "$fault" dead_ticks 0)"
     [[ "$ticks" == 0 ]] || breaker_update "$fault" dead_ticks integer 0
@@ -458,21 +494,23 @@ recover_dns_tick() {
   case "$rung" in
     0)
       action=dns-flush; result=failed
+      begin_recovery_decision dns_dead "$action" "$((cycles * 2 + 1))" dns-probe-failed
       root_call dns-flush >/dev/null 2>&1 && result=issued
       breaker_update dns_dead rung integer 1 last_action string "$action" last_action_at integer "$now"
-      action_log dns_dead 1 "$action" "$result" closed
+      finish_recovery_command "$result" || action_log dns_dead 1 "$action" "$result" closed
       ;;
     1)
-      action=magicdns-off; result=issued
-      [[ -x "$TAILSCALE_CLI" ]] && "$TAILSCALE_CLI" set --accept-dns=false >/dev/null 2>&1 || true
+      action=dns-fallback; result=failed
+      begin_recovery_decision dns_dead "$action" "$((cycles * 2 + 2))" dns-probe-still-failing
+      if [[ -x "$TAILSCALE_CLI" ]] && "$TAILSCALE_CLI" set --accept-dns=false >/dev/null 2>&1; then result=issued; fi
       if dns_override_supported; then
-        action=dns-override; result=failed
+        action=dns-override
         root_call dns-override >/dev/null 2>&1 && result=issued
       else
-        root_call dns-flush >/dev/null 2>&1 || true
+        root_call dns-flush >/dev/null 2>&1 && result=issued
       fi
       breaker_update dns_dead rung integer 2 last_action string "$action" last_action_at integer "$now"
-      action_log dns_dead 2 "$action" "$result" closed
+      finish_recovery_command "$result" || action_log dns_dead 2 "$action" "$result" closed
       ;;
     *)
       # Re-probe point after the top DNS action. Do not restart a VPN from a
@@ -499,7 +537,10 @@ recover_crd_tick() {
   breaker_update crd_wedged dead_ticks integer "$ticks"
   (( ticks >= 2 )) || return 0
   cycles="$(breaker_get crd_wedged cycles 0)"; now="$(now_epoch)"
+  begin_recovery_decision crd_wedged restart-crd "$((cycles + 1))" remote-desktop-probe-failed
   root_call restart-crd >/dev/null 2>&1 && result=issued
+  local traced=no
+  if finish_recovery_command "$result"; then traced=yes; fi
   cycles=$((cycles + 1))
   if (( cycles >= MAX_CYCLES )); then
     breaker_update crd_wedged cycles integer "$cycles"
@@ -507,7 +548,7 @@ recover_crd_tick() {
   else
     breaker_update crd_wedged cycles integer "$cycles" rung integer 0 \
       last_action string restart-crd last_action_at integer "$now"
-    action_log crd_wedged 1 restart-crd "$result" closed
+    [[ "$traced" == yes ]] || action_log crd_wedged 1 restart-crd "$result" closed
   fi
 }
 
@@ -769,15 +810,16 @@ probe_and_decide() {
     if [[ "$WATCH" == yes && "$REVERT" == yes && "$VPN_PATH_FAIL_TICKS" -ge "$VPN_FAIL_TICKS_REQUIRED" ]]; then
       auto_reason="post-grace VPN-path failure: e2e=$e2e dns=$dns tailscale=$ts"
       auto_at="$(now_iso)"
+      begin_recovery_decision vpn_path restore-plain-network "$VPN_PATH_FAIL_TICKS" post-grace-vpn-path-failure
       if restore_plain_network; then
         auto=true
         LAST_AUTO_DISCONNECT_AT="$auto_at"; LAST_AUTO_DISCONNECT_REASON="$auto_reason"; LAST_AUTO_DISCONNECT_EPOCH="$now"
-        action_log vpn_path disconnect restore-plain-network issued closed
+        finish_recovery_command issued || action_log vpn_path disconnect restore-plain-network issued closed
         state="$(vpn_state)"; state="${state:-Disconnected}"
         LAST_STATE="$state"; CONNECT_OBSERVED_AT=0
       else
         log "plain-network restore refused because transfer containment was not confirmed"
-        action_log vpn_path disconnect restore-plain-network failed open
+        finish_recovery_command failed || action_log vpn_path disconnect restore-plain-network failed open
       fi
     fi
   elif [[ "$state" == Connected && "$e2e" == false ]]; then
@@ -828,8 +870,13 @@ probe_and_decide() {
   fi
 
   if [[ "$WATCH" == yes && "$dns" == true ]]; then fault_recovered dns_dead; fi
-  if [[ "$WATCH" == yes ]] && { [[ "$crdreq" == false || "$crd" == true ]]; }; then
+  if [[ "$WATCH" == yes && "$crdreq" == false ]]; then
+    fault_recovered crd_wedged requirement-ended
+  elif [[ "$WATCH" == yes && "$crd" == true ]]; then
     fault_recovered crd_wedged
+  fi
+  if [[ "$WATCH" == yes && "$e2e" == true && "$dns" == true ]]; then
+    observe_recovery_outcome vpn_path probe-recovered || true
   fi
 
   if [[ -n "$LAST_AUTO_DISCONNECT_AT" ]] && (( now - LAST_AUTO_DISCONNECT_EPOCH < STICKY_TTL )); then

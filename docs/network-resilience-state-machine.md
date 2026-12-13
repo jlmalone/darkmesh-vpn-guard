@@ -169,6 +169,24 @@ quits or relaunches the transfer client. For a stopped client, it may refresh a
 stale saved binding without launching the application. The doctor refuses that
 edit if the client starts before its running-state check.
 
+Recovery history identifies the owner of each recorded decision:
+
+| Owner | Decision |
+| --- | --- |
+| Posture controller | Apply an operator-selected network policy. |
+| Reconnect watchdog | Reconnect the VPN or yield to required connectivity. |
+| Healthcheck watchdog | Request bounded DNS, remote desktop or plain-network recovery after a failed observation. |
+| Transfer guard | Establish or clear transfer containment and read back the rule state. |
+
+A command result and a later recovery probe are separate observations.
+If the watchdog restarts before it can correlate the later probe, the
+earlier command remains recorded without a linked outcome.
+
+Network policy controls permission to transfer, the separate transfer
+intent controls whether work is wanted, and application launch remains an
+operator decision. An available network path does not authorize launching
+the client or resuming previously paused transfers.
+
 When a running transfer client's binding changes, preference readback is not
 sufficient socket-recovery evidence. The owner contains and journals the active
 set and waits for an operator restart with the current tunnel binding. Repair
