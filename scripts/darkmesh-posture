@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Versioned Darkmesh posture control. Read paths never mutate networking."""
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -17,6 +19,7 @@ STATUS = Path(os.environ.get("DARKMESH_STATUS_FILE", "/tmp/darkmesh-status.json"
 PEERS = Path(os.environ.get("DARKMESH_POSTURE_PEERS", HOME / ".config/darkmesh/posture-peers.conf"))
 PROTECT_TAILSCALE = Path(os.environ.get("DARKMESH_PROTECT_TAILSCALE_FILE", HOME / ".config/darkmesh/protect-tailscale"))
 LOCK = Path(os.environ.get("DARKMESH_POSTURE_LOCK", HOME / ".config/darkmesh/posture.apply.lock"))
+TRANSITION_FILE = LOCK.with_name(LOCK.name + ".transition.json")
 ROOT = Path(__file__).resolve().parent
 HEALTH = os.environ.get("DARKMESH_HEALTHCHECK", str(ROOT / "darkmesh-healthcheck"))
 UP = os.environ.get("DARKMESH_UP", str(ROOT / "darkmesh-up"))
@@ -216,8 +219,46 @@ def ssh_reachability():
     return any(value.get("available") for value in values) if values else None
 def acquire_lock():
     LOCK.parent.mkdir(parents=True,exist_ok=True)
-    try: return os.open(str(LOCK),os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
-    except FileExistsError: return None
+    handle=os.open(LOCK,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    try:
+        fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        return handle
+    except BlockingIOError:
+        os.close(handle)
+        return None
+    except BaseException:
+        os.close(handle)
+        raise
+def read_transition():
+    try:
+        data=json.loads(TRANSITION_FILE.read_text())
+        return data if isinstance(data,dict) else {}
+    except (OSError,ValueError): return {}
+def write_transition(data):
+    with tempfile.NamedTemporaryFile(mode="w",dir=TRANSITION_FILE.parent,delete=False) as stream:
+        temp=Path(stream.name)
+        try:
+            json.dump(data,stream,separators=(",",":"))
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            temp.replace(TRANSITION_FILE)
+        finally:
+            temp.unlink(missing_ok=True)
+def transition_status():
+    data=read_transition()
+    if data.get("state")!="applying": return data or None
+    try:
+        with LOCK.open("rb") as stream:
+            fcntl.flock(stream,fcntl.LOCK_SH|fcntl.LOCK_NB)
+            data=read_transition()
+    except BlockingIOError:
+        return data
+    except OSError:
+        return {**data,"state":"recovery-required"}
+    if data.get("state")=="applying":
+        return {**data,"state":"interrupted"}
+    return data or None
 def apply(profile_id, replace_host_policy=False):
     p=get_profile(profile_id)
     if not p: emit({"schema":2,"kind":"darkmesh-posture-apply","applied":False,"reason":"unknown-profile"},2)
@@ -232,6 +273,14 @@ def apply(profile_id, replace_host_policy=False):
         # Apply changes policy immediately. Failed convergence leaves that
         # policy active and visibly unmet until recovery or another apply.
         evidence=[]
+        prior=read_transition()
+        leaving_strict=profile_id!=STRICT_PROFILE and (
+            previous==STRICT_PROFILE or
+            (prior.get("state") in ("applying","degraded") and prior.get("strictCleanupRequired") is True)
+        )
+        record={"schema":1,"profile":profile_id,"previousProfile":previous,"state":"applying",
+                "startedAt":now(),"strictCleanupRequired":leaving_strict}
+        write_transition(record)
         if host_policy_conflict(p):
             temp=PROTECT_TAILSCALE.with_name(PROTECT_TAILSCALE.name+f".tmp.{os.getpid()}")
             temp.write_text("off\n"); os.chmod(temp,0o600); temp.replace(PROTECT_TAILSCALE)
@@ -239,15 +288,17 @@ def apply(profile_id, replace_host_policy=False):
         write_desired(profile_id); write_enforced(profile_id)
         transition=p["transition"]; initial_ssh=ssh_reachability() if transition.get("vpn")=="attempt-with-rollback" else None
         def failed(reason, post=None):
+            write_transition({**record,"state":"degraded","reason":reason,"finishedAt":now()})
             current=post if post is not None else observed()
             emit({"schema":2,"kind":"darkmesh-posture-apply","profile":profile_id,"applied":True,"converged":False,"reason":reason,"initial":initial,"postcondition":current,"assessment":assess(p,current),"actions":evidence,"rollback":{"attempted":False,"reason":"policy-persists"}},3)
         if profile_id==STRICT_PROFILE:
             if vpn_get("networklock")!="true" and not invoke("enable-persistent-network-lock",[EXPRESSVPN,"set","networklock","true"],evidence): failed("network-lock-enable-failed")
             if vpn_get("splittunnel")!="false" and not invoke("disable-split-tunnel",[EXPRESSVPN,"set","splittunnel","false"],evidence): failed("split-tunnel-disable-failed")
             if not strict_guard()["active"]: failed("strict-guard-readback-failed")
-        if previous==STRICT_PROFILE and profile_id!=STRICT_PROFILE:
+        if leaving_strict:
             if vpn_get("networklock")=="true" and not invoke("leave-persistent-network-lock",[EXPRESSVPN,"set","networklock","false"],evidence): failed("strict-guard-exit-failed")
             if vpn_get("splittunnel")=="false" and not invoke("restore-split-tunnel",[EXPRESSVPN,"set","splittunnel","true"],evidence): failed("split-tunnel-restore-failed")
+            if vpn_get("networklock")!="false" or vpn_get("splittunnel")!="true": failed("strict-exit-readback-failed")
         if profile_id==STRICT_PROFILE and initial.get("vpn") is True and initial.get("strictGuard",{}).get("splitTunnel")!="false":
             if not invoke("reconnect-for-split-tunnel-change",[PLAIN_RESTORE],evidence): failed("strict-reconnect-preparation-failed")
         needs_plain_transition = transition.get("vpn") == "panic" or (transition.get("vpn") == "panic-before-repair" and initial.get("tailscale") is not True)
@@ -267,13 +318,12 @@ def apply(profile_id, replace_host_policy=False):
             invoke("protect-higher-priority-path",[PANIC],evidence)
             failed("higher-priority-regression")
         if final["severity"] in ("red","gray") or (profile_id==STRICT_PROFILE and final["state"]=="blocked"): failed("postcondition-failed",post)
+        write_transition({**record,"state":"converged","finishedAt":now()})
         emit({"schema":2,"kind":"darkmesh-posture-apply","profile":profile_id,"applied":True,"converged":True,"initial":initial,"postcondition":post,"assessment":final,"actions":evidence,"rollback":{"attempted":False,"reason":"policy-persists"}})
     finally:
         os.close(handle)
-        try: LOCK.unlink()
-        except FileNotFoundError: pass
 def show():
-    desired=read_desired(); enforced=read_enforced(); p=get_profile(enforced); obs=observed(); emit({"schema":2,"kind":"darkmesh-posture","desiredProfile":desired,"enforcedProfile":enforced,"profile":p,"observed":obs,"assessment":assess(p,obs) if p else {"severity":"gray","state":"unavailable","reason":"profile-unselected","required":{},"preferred":{},"forbidden":{}}})
+    desired=read_desired(); enforced=read_enforced(); p=get_profile(enforced); obs=observed(); emit({"schema":2,"kind":"darkmesh-posture","desiredProfile":desired,"enforcedProfile":enforced,"profile":p,"observed":obs,"transition":transition_status(),"assessment":assess(p,obs) if p else {"severity":"gray","state":"unavailable","reason":"profile-unselected","required":{},"preferred":{},"forbidden":{}}})
 def report():
     desired=read_desired(); enforced=read_enforced(); p=get_profile(enforced); obs=observed(); ts=tailscale_status()
     audit=run([AUDIT,"--json"],max(12,PROBE_TIMEOUT+2)); doctor=run([DOCTOR,"--check"],max(12,PROBE_TIMEOUT+2))
@@ -285,7 +335,7 @@ def report():
         return value
     transfer=check(doctor); detail=f"{transfer['stdout']}\n{transfer['stderr']}".lower()
     transfer["state"]="ready" if transfer["ok"] else ("unconfigured" if "missing:" in detail or "not configured" in detail else "blocked")
-    emit({"schema":2,"kind":"darkmesh-posture-report","generatedAt":now(),"desiredProfile":desired,"enforcedProfile":enforced,"observed":obs,"assessment":assess(p,obs) if p else {"severity":"gray","state":"unavailable","reason":"profile-unselected","required":{},"preferred":{},"forbidden":{}},"tailscale":{"backend":ts.get("backend"),"selfOnline":ts.get("selfOnline"),"warnings":ts.get("healthWarnings",[])},"audit":check(audit,True),"transferReadiness":transfer})
+    emit({"schema":2,"kind":"darkmesh-posture-report","generatedAt":now(),"desiredProfile":desired,"enforcedProfile":enforced,"observed":obs,"transition":transition_status(),"assessment":assess(p,obs) if p else {"severity":"gray","state":"unavailable","reason":"profile-unselected","required":{},"preferred":{},"forbidden":{}},"tailscale":{"backend":ts.get("backend"),"selfOnline":ts.get("selfOnline"),"warnings":ts.get("healthWarnings",[])},"audit":check(audit,True),"transferReadiness":transfer})
 def health():
     result=run([HEALTH], max(PROBE_TIMEOUT, 12))
     if not result["ok"]: emit({"schema":2,"kind":"darkmesh-posture-health","available":False,"reason":result["stderr"] or "healthcheck-failed"},1)
