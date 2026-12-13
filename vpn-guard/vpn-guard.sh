@@ -336,6 +336,7 @@ policy_generation() {
 # Publish the requested state separately from kernel rule readback.
 write_pf_sidecar() {
   local requested="$1" action_ok="$2" generation="$3" enabled=false wired=null active=null
+  local decision_id="${4:-}" started="${5:-}" elapsed_from="${6:-0}"
   local main_rules rules expected reason=pf-unavailable now tmp
   now="$(date -u +%FT%TZ)"
   pf_enabled_now && enabled=true
@@ -372,6 +373,9 @@ write_pf_sidecar() {
     active=null
     reason=policy-generation-unconfirmed
   fi
+  if [[ -n "$decision_id" ]]; then
+    log "containment-observed id=$decision_id started=$started generation=${generation:-unknown} requested=$requested observed=$active operation=$action_ok reason=$reason elapsed_ms=$(((SECONDS - elapsed_from) * 1000))"
+  fi
   tmp="$(mktemp -t darkmesh-pf)" || return 0
   cat > "$tmp" <<EOF
 {
@@ -403,10 +407,14 @@ apply_pf_safe() {
 }
 
 main() {
-  local generation
+  local generation decision_id="" started="" elapsed_from=0 requested=false operation=null
   generation="$(policy_generation)" || generation=""
   if [[ "${1:-}" == --force-unsafe ]]; then
     local action_ok=yes
+    decision_id="$(/usr/bin/uuidgen 2>/dev/null)" || decision_id=""
+    started="$(date -u +%FT%TZ)"
+    elapsed_from="$SECONDS"
+    [[ -z "$decision_id" ]] || log "containment-requested id=$decision_id generation=${generation:-unknown} requested=true reason=forced-unsafe"
     log "forced unsafe: restoring transfer-client containment before network recovery"
     ensure_pf_enabled && apply_pf_unsafe || action_ok=no
     if [[ "$(transfer_desired)" == active ]]; then
@@ -417,7 +425,8 @@ main() {
     else
       client_pause_all || action_ok=no
     fi
-    if [[ "$action_ok" == yes ]]; then write_pf_sidecar true true "$generation"; else write_pf_sidecar true false "$generation"; fi
+    if [[ "$action_ok" == yes ]]; then operation=true; else operation=false; fi
+    write_pf_sidecar true "$operation" "$generation" "$decision_id" "$started" "$elapsed_from"
     if [[ "$action_ok" == yes ]]; then log "UNSAFE"; return 0; fi
     log "ERROR: forced unsafe containment could not be verified"
     return 1
@@ -428,6 +437,7 @@ main() {
   is_vpn_connected && vpn=yes
   is_hotspot && hot=yes
   if [[ "$vpn" == yes && "$hot" == no ]]; then mode=safe; else mode=unsafe; fi
+  [[ "$mode" != unsafe ]] || requested=true
   if [[ "$mode" == unsafe || "$(transfer_desired)" == paused ]]; then transfer=paused; else transfer=active; fi
   last_mode="$(state_value mode)"
   last_transfer="$(state_value transfer)"
@@ -436,11 +446,17 @@ main() {
   (( now - last_action >= REASSERT_SECONDS )) && reassert=yes
 
   if [[ "$mode" != "$last_mode" || "$transfer" != "$last_transfer" || "$reassert" == yes ]]; then
+    local decision_reason=periodic-reassert
     if [[ "$mode" != "$last_mode" || "$transfer" != "$last_transfer" ]]; then
+      decision_reason=state-change
       log "state changed: vpn=$vpn hotspot=$hot mode=$mode transfer=$transfer"
     else
       log "reasserting mode=$mode transfer=$transfer"
     fi
+    decision_id="$(/usr/bin/uuidgen 2>/dev/null)" || decision_id=""
+    started="$(date -u +%FT%TZ)"
+    elapsed_from="$SECONDS"
+    [[ -z "$decision_id" ]] || log "containment-requested id=$decision_id generation=${generation:-unknown} requested=$requested reason=$decision_reason"
     if [[ "$mode" == unsafe ]]; then
       ensure_pf_enabled && apply_pf_unsafe || action_ok=no
       if [[ "$(transfer_desired)" == paused ]]; then
@@ -470,14 +486,9 @@ main() {
       apply_pf_safe || action_ok=no
     fi
     [[ "$action_ok" != yes ]] || write_guard_state "$mode" "$transfer" "$now"
-  fi
-
-  local requested=false operation=null
-  [[ "$mode" != unsafe ]] || requested=true
-  if [[ "$mode" != "$last_mode" || "$transfer" != "$last_transfer" || "$reassert" == yes ]]; then
     if [[ "$action_ok" == yes ]]; then operation=true; else operation=false; fi
   fi
-  write_pf_sidecar "$requested" "$operation" "$generation"
+  write_pf_sidecar "$requested" "$operation" "$generation" "$decision_id" "$started" "$elapsed_from"
 }
 
 # Run main only when executed directly; allows sourcing for tests.

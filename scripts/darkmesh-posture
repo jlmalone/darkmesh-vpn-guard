@@ -26,6 +26,7 @@ TRANSITION_HISTORY = LOCK.with_name(LOCK.name + ".history.json")
 RECONNECT_STATE = Path(os.environ.get("DARKMESH_RECONNECT_STATE", HOME / ".config/darkmesh/reconnect-state"))
 RECONNECT_HISTORY = Path(os.environ.get("DARKMESH_RECONNECT_HISTORY", f"{RECONNECT_STATE}.history.tsv"))
 HEALTH_ACTIONS = Path(os.environ.get("DARKMESH_LOG_DIR", HOME / "Library/Logs/darkmesh")) / "actions.log"
+GUARD_ACTIONS = HOME / "Library/Logs/vpn-guard/vpn-guard.log"
 MAX_TRANSITION_HISTORY = 64
 ROOT = Path(__file__).resolve().parent
 HEALTH = os.environ.get("DARKMESH_HEALTHCHECK", str(ROOT / "darkmesh-healthcheck"))
@@ -339,29 +340,35 @@ def read_reconnect_history():
         if re.fullmatch(r"[0-9]{1,12}",elapsed): row["elapsedMs"]=int(elapsed)
         records[decision_id]=row
     return list(records.values())
-def read_healthcheck_history():
+def read_log_tail(path):
     try:
-        fd=os.open(HEALTH_ACTIONS,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
     except FileNotFoundError:
         return []
     with os.fdopen(fd,"rb") as stream:
         info=os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
-            raise ValueError("Healthcheck actions must be a regular file")
+            raise ValueError("Recovery actions must be a regular file")
         start=max(0,info.st_size-65536)
         stream.seek(start)
         payload=stream.read(65536)
-    records=[]
     offset=start
     lines=payload.splitlines(keepends=True)
-    labels={"dns_dead":"DNS recovery","crd_wedged":"Remote desktop recovery","vpn_path":"Network recovery"}
-    states={"issued":"command-issued","ok":"reported-ok","failed":"command-failed",
-            "still-dead":"fault-still-present","gave-up":"breaker-open"}
+    intact=[]
     for index,line in enumerate(lines):
         position=offset
         offset+=len(line)
         if (start and index==0) or not line.endswith(b"\n"):
             continue
+        intact.append((info.st_dev,info.st_ino,position,line))
+    return intact
+
+def read_healthcheck_history():
+    records=[]
+    labels={"dns_dead":"DNS recovery","crd_wedged":"Remote desktop recovery","vpn_path":"Network recovery"}
+    states={"issued":"command-issued","ok":"reported-ok","failed":"command-failed",
+            "still-dead":"fault-still-present","gave-up":"breaker-open"}
+    for device,inode,position,line in read_log_tail(HEALTH_ACTIONS):
         match=re.fullmatch(
             rb"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z) fault=([a-z_]+) "
             rb"rung=([a-z0-9-]{1,16}) verb=([a-z0-9-]{1,32}) result=([a-z-]+) breaker=(open|closed)\n",line,
@@ -371,13 +378,52 @@ def read_healthcheck_history():
         started,fault,rung,verb,result,breaker=(value.decode("ascii") for value in match.groups())
         if fault not in labels or result not in states:
             continue
-        row={"decisionId":str(uuid.uuid5(uuid.NAMESPACE_OID,f"{info.st_dev}:{info.st_ino}:{position}:{line.hex()}")),
+        row={"decisionId":str(uuid.uuid5(uuid.NAMESPACE_OID,f"{device}:{inode}:{position}:{line.hex()}")),
              "profile":labels[fault],"state":states[result],"startedAt":started,
              "reason":f"{verb} · rung {rung} · breaker {breaker}"}
         if rung=="recovered":
             row.update(state="fault-observed-recovered",reason="Healthcheck reported recovery")
         records.append(row)
     return records[-MAX_TRANSITION_HISTORY:]
+
+def read_containment_history():
+    records={}
+    timestamp=rb"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)"
+    decision=rb"id=([a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})"
+    generation=rb" generation=([a-f0-9]{64}|unselected|unknown)"
+    request=re.compile(timestamp+rb" containment-requested "+decision+generation+
+                       rb" requested=(true|false) reason=(forced-unsafe|state-change|periodic-reassert)\n")
+    outcome=re.compile(timestamp+rb" containment-observed "+decision+rb" started="+timestamp+generation+
+                       rb" requested=(true|false) observed=(true|false|null) operation=(true|false)"+
+                       rb" reason=(confirmed|pf-unavailable|rule-readback-unavailable|anchor-hook-unconfirmed|"
+                       rb"rule-mismatch|operation-failed|policy-generation-unconfirmed) elapsed_ms=([0-9]{1,12})\n")
+    for _,_,_,line in read_log_tail(GUARD_ACTIONS):
+        match=request.fullmatch(line)
+        if match:
+            started,decision_id,digest,requested,reason=(part.decode("ascii") for part in match.groups())
+            records[decision_id]={"decisionId":decision_id,"profile":"Transfer containment",
+                                  "state":"outcome-unrecorded","startedAt":started,
+                                  "reason":f"Requested {'blocking' if requested=='true' else 'clear'} · {reason}",
+                                  "policyDigest":digest}
+            continue
+        match=outcome.fullmatch(line)
+        if not match:
+            continue
+        finished,decision_id,started,digest,requested,observed,operation,reason,elapsed=(
+            part.decode("ascii") for part in match.groups()
+        )
+        if finished < started:
+            continue
+        known=(reason=="confirmed" and operation=="true" and requested==observed)
+        state=(("guard-observed-blocking" if observed=="true" else "guard-observed-clear")
+               if known else "guard-readback-unverified")
+        request_detail=records.get(decision_id,{}).get(
+            "reason",f"Requested {'blocking' if requested=='true' else 'clear'}"
+        )
+        records[decision_id]={"decisionId":decision_id,"profile":"Transfer containment","state":state,
+                              "startedAt":started,"finishedAt":finished,"elapsedMs":int(elapsed),
+                              "reason":f"{request_detail} · {reason}","policyDigest":digest}
+    return list(records.values())[-MAX_TRANSITION_HISTORY:]
 
 def history():
     current=transition_status()
@@ -397,6 +443,10 @@ def history():
         available=False
     try:
         records+=read_healthcheck_history()
+    except (OSError, ValueError):
+        available=False
+    try:
+        records+=read_containment_history()
     except (OSError, ValueError):
         available=False
     records=sorted(records,key=lambda row: str(row.get("startedAt","")))[-MAX_TRANSITION_HISTORY:]
