@@ -274,10 +274,10 @@ print("{}/{}".format(prefs.get("current_network_interface", ""), prefs.get("curr
 ' 2>/dev/null
 }
 # A preference readback alone does not prove the engine reopened its sockets.
-# Contain on a changed binding; application lifecycle belongs to the operator.
+# Keep containment during a rebind. Restart a running client only with opt-in.
 # Limit repair/log attempts across supervisor restarts to one per five minutes.
 repin_only() {
-  local tif="$1" ip="$2" cur expected
+  local tif="$1" ip="$2" cur expected desired
   if ! pgrep -x "$CLIENT_PROC" >/dev/null 2>&1; then
     rebind_client
     return $?
@@ -289,6 +289,16 @@ repin_only() {
     client_rebind_after=$((now + 300))
     persist_recovery_state
     "$VPN_GUARD" --force-unsafe >>"$LOG" 2>&1 || return 1
+    desired="$(cat "${DARKMESH_TRANSFER_DESIRED:-$HOME/.config/darkmesh/transfer-desired}" 2>/dev/null)"
+    if [[ "${DARKMESH_TRANSFER_AUTO_REBIND:-no}" == yes && "$desired" == active &&
+          -x "$DOCTOR" && "$cur" != "/" && -n "$cur" ]]; then
+      if "$DOCTOR" --fix --quit --relaunch --require-running >>"$LOG" 2>&1; then
+        log "  restarted transfer client for $expected; awaiting live binding confirmation"
+      else
+        log "  automatic transfer rebind failed; containment retained"
+      fi
+      return 1
+    fi
     log "  changed transfer binding; containment retained until operator restarts client for $expected"
     return 1
   else

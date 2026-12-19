@@ -332,10 +332,12 @@ of version control. If the file is absent the scripts still run, against the neu
 defaults.
 
 Automatic incident recovery also requires positive trust for the current Wi-Fi.
-The reconnect watchdog never opens, quits or relaunches the transfer application.
-A closed application stays closed. It may refresh the saved binding while the
-client is stopped; a running client with a stale binding stays contained until
-the operator restarts it. Explicit setup and doctor commands remain operator actions.
+By default a running client with a stale binding stays contained until the
+operator restarts it. Set `DARKMESH_TRANSFER_AUTO_REBIND=yes` in the private transfer
+client configuration to allow the watchdog to recover a reachable client already
+running with active transfer intent when its VPN binding goes stale. The watchdog confirms containment before
+restarting the client, rate-limits attempts, and waits for live binding confirmation.
+A closed application stays closed. The watchdog may refresh its saved binding.
 
 While connected to a network you explicitly trust, enroll its gateway identity:
 

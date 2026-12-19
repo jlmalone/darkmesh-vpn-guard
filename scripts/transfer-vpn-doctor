@@ -20,6 +20,7 @@ FIX=no
 QUIT_CLIENT=no
 RELAUNCH=no
 CHECK=no
+REQUIRE_RUNNING=no
 
 usage() {
   cat <<'EOF'
@@ -35,6 +36,7 @@ ExpressVPN tunnel.
   --quit      With --fix, quit the client first, wait for it to exit, then edit.
   --relaunch  With --fix, relaunch the client after editing so vpn-guard can
               resume it (resume is a no-op when the client isn't running).
+  --require-running  With --fix --quit --relaunch, skip a client already closed.
 
 The actual client identifiers are decoded at runtime so this public source does
 not advertise them.
@@ -47,6 +49,7 @@ while [[ $# -gt 0 ]]; do
     --quit) QUIT_CLIENT=yes ;;
     --relaunch) RELAUNCH=yes ;;
     --check) CHECK=yes ;;
+    --require-running) REQUIRE_RUNNING=yes ;;
     -h|--help) usage; exit 0 ;;
     *) echo "ERROR: unknown argument: $1" >&2; usage; exit 2 ;;
   esac
@@ -225,7 +228,7 @@ if [[ -n "$vpn_iface" && -n "$vpn_addr" ]]; then
   if [[ "$client_iface" != "$vpn_iface" || "$client_addr" != "$vpn_addr" ]]; then
     echo "STALE-BINDING: client is bound to ${client_iface:-unset}/${client_addr:-unset}, but ExpressVPN is ${vpn_iface}/${vpn_addr}."
     echo "  Result: the client may look stuck. This is fail-closed, not a leak."
-    status=STALE_BINDING
+    [[ "$status" == OK ]] && status=STALE_BINDING
   else
     echo "OK: client binding matches the current ExpressVPN tunnel."
   fi
@@ -261,6 +264,7 @@ fi
 [[ "$connection_state" == "Connected" ]] || die "refusing --fix because ExpressVPN is not connected"
 [[ -n "$vpn_iface" && -n "$vpn_addr" ]] || die "refusing --fix because ExpressVPN tunnel is unknown"
 [[ -z "$ts_iface" || "$ts_iface" != "$vpn_iface" ]] || die "refusing --fix because ExpressVPN tunnel matches Tailscale interface"
+[[ "$status" != NO_GO ]] || die "refusing --fix while the transfer client is excluded from the VPN"
 
 # Network Lock is informational only in this project. Our fail-closed safety
 # comes from: (1) the client's socket-bind to the VPN utun (no fallback path
@@ -272,6 +276,10 @@ if [[ "$network_lock" != "true" ]]; then
   echo "  NOTE: proceeding with --fix in relaxed mode (Network Lock off); fail-closed safety still enforced by binding + PF + vpn-guard." >&2
 fi
 
+if [[ "$REQUIRE_RUNNING" == yes ]]; then
+  [[ "$QUIT_CLIENT" == yes && "$RELAUNCH" == yes ]] || die "--require-running requires --quit --relaunch"
+  client_running || die "client already closed; leaving it closed"
+fi
 if client_running; then
   if [[ "$QUIT_CLIENT" == "yes" ]]; then
     echo "Quitting transfer client..."
@@ -284,6 +292,8 @@ if client_running; then
   else
     die "client is running. Quit it first, or run transfer-vpn-doctor --fix --quit"
   fi
+elif [[ "$REQUIRE_RUNNING" == yes ]]; then
+  die "client closed before the requested restart; leaving it closed"
 fi
 
 backup="${CLIENT_CONF}.bak.$(date +%Y%m%d%H%M%S)"
@@ -326,6 +336,8 @@ echo "  InterfaceAddress: $vpn_addr"
 echo "  Backup:           $backup"
 
 if [[ "$RELAUNCH" == "yes" ]]; then
+  "$0" --check >/dev/null || die "VPN binding changed during repair; leaving the client closed"
   echo "Relaunching the transfer client..."
-  open -a "$CLIENT_APP" 2>/dev/null && echo "  relaunched" || echo "  WARN: relaunch failed"
+  open -a "$CLIENT_APP" 2>/dev/null || die "relaunch failed"
+  echo "  relaunched"
 fi
